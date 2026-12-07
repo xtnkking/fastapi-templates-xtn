@@ -12,6 +12,8 @@
 # 2026/10/22    XTN       V1.002        目录接口测试直接运行权限检查并隔离外部依赖
 # 2026/10/26    XTN       V1.003        用户权限信息类型统一使用 UserInfo，保持原有验证行为
 # 2026/11/28    XTN       V1.004        验证权限名称、业务分组和实际路由关联的完整双语响应
+# 2026/12/07    XTN       V1.005        验证按角色查询权限的参数、查看权限、目标范围和分页
+# 2026/12/07    XTN       V1.006        验证分组参数、角色组合筛选和原有查看权限边界
 # --------------------------------------------------------------------------------------------------
 
 import asyncio
@@ -34,13 +36,17 @@ from app.core.access.permissions import (
     PermissionSpec,
     get_permission_description,
 )
+from app.core.exceptions import AppError
 from app.core.i18n.messages import CATALOGS, MessageKey, translate_for_locale
 from app.core.ids import new_entity_id
 from app.db.postgres_db import get_postgres_session
 from app.main import app
 from app.models.postgres.permission import Permission
+from app.models.postgres.role import Role
 from app.repositories.postgres.permission_repository import permission_repository
+from app.repositories.postgres.role_repository import role_repository
 from app.schemas.permission import PermissionResponse
+from app.services.permission_service import permission_service
 
 
 @pytest.fixture
@@ -312,3 +318,295 @@ async def test_permission_api_returns_catalog_metadata_and_real_http_consumers(
         assert item["name"] == translate_for_locale(locale, spec.name)
         assert item["description"] == get_permission_description(key, locale=locale)
     assert permission.description == "业务作者写下的原始说明"
+
+
+@pytest.fixture
+def role_permissions_context(
+    unprivileged_authorization_context: AuthorizationContext,
+) -> AuthorizationContext:
+    """提供有目录及角色查看权的普通管理员，供角色权限查询测试使用。"""
+    original = unprivileged_authorization_context
+    return replace(
+        original,
+        user_info=UserInfo.build(
+            user_id=original.login_info.user_id,
+            user_is_active=True,
+            user_is_protected=False,
+            token_version=original.login_info.token_version,
+            roles=(RoleGrant(
+                role_id=new_entity_id("R"), key="role_reader", level=500,
+                permissions=frozenset({PermissionKey.PERMISSIONS_READ.value, PermissionKey.ROLES_READ.value}),
+                is_system=False, is_protected=False, is_super_admin=False,
+            ),),
+        ),
+    )
+
+
+async def test_permission_list_without_role_keeps_catalog_access(
+    permissions_client: tuple[AsyncClient, Permission], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只读目录不需要角色查看权，也不查询任何角色；仓储收到无角色筛选。"""
+    client, permission = permissions_client
+    get_role = AsyncMock()
+    monkeypatch.setattr(role_repository, "get_role_detail", get_role)
+
+    response = await client.get("/api/v1/permissions/list")
+
+    assert response.status_code == 200
+    assert response.json()["data"]["items"][0]["id"] == permission.id
+    get_role.assert_not_awaited()
+    count_permissions = cast(AsyncMock, permission_repository.count_live_permissions)
+    list_permissions = cast(AsyncMock, permission_repository.list_live_permissions)
+    assert count_permissions.await_args is not None
+    assert count_permissions.await_args.kwargs == {"role_id": None, "group_key": None}
+    assert list_permissions.await_args is not None
+    assert list_permissions.await_args.kwargs == {"offset": 0, "limit": 20, "role_id": None, "group_key": None}
+
+
+@pytest.mark.parametrize("role_id", ["", "not-a-role", "00000000-0000-4000-8000-000000000000", "U4N8Q2V6B9K3M7X"])
+async def test_permission_role_filter_rejects_invalid_ids_before_query(
+    permissions_client: tuple[AsyncClient, Permission], monkeypatch: pytest.MonkeyPatch, role_id: str,
+) -> None:
+    """空值、任意文字、UUID 和用户 ID 都不能冒充角色 ID 进入查询。"""
+    client, _ = permissions_client
+    get_role = AsyncMock()
+    monkeypatch.setattr(role_repository, "get_role_detail", get_role)
+
+    response = await client.get("/api/v1/permissions/list", params={"role_id": role_id})
+
+    assert response.status_code == 422
+    get_role.assert_not_awaited()
+    cast(AsyncMock, permission_repository.count_live_permissions).assert_not_awaited()
+    cast(AsyncMock, permission_repository.list_live_permissions).assert_not_awaited()
+
+
+@pytest.mark.parametrize("permission_keys", [
+    frozenset(), frozenset({PermissionKey.ROLES_READ.value}), frozenset({PermissionKey.PERMISSIONS_READ.value}),
+], ids=("neither", "role-read-only", "catalog-read-only"))
+@pytest.mark.parametrize("group_key", [None, PermissionGroup.OTHER])
+async def test_permission_role_filter_requires_both_read_permissions(
+    permissions_client: tuple[AsyncClient, Permission], monkeypatch: pytest.MonkeyPatch,
+    override_management: Callable[[AuthorizationContext], None],
+    role_permissions_context: AuthorizationContext, permission_keys: frozenset[str], group_key: PermissionGroup | None,
+) -> None:
+    """查角色已绑定权限必须同时有两项查看权；即使加分组条件，也不能绕过检查。"""
+    client, _ = permissions_client
+    context = replace(
+        role_permissions_context,
+        user_info=replace(role_permissions_context.user_info, permissions=permission_keys),
+    )
+    override_management(context)
+    get_role = AsyncMock()
+    monkeypatch.setattr(role_repository, "get_role_detail", get_role)
+
+    params = {"role_id": new_entity_id("R")}
+    if group_key is not None:
+        params["group_key"] = group_key.value
+    response = await client.get("/api/v1/permissions/list", params=params)
+
+    assert response.status_code == 403
+    assert response.json()["code"] == 40301
+    get_role.assert_not_awaited()
+    cast(AsyncMock, permission_repository.count_live_permissions).assert_not_awaited()
+    cast(AsyncMock, permission_repository.list_live_permissions).assert_not_awaited()
+
+
+@pytest.mark.parametrize("group_key", [None, PermissionGroup.OTHER])
+async def test_permission_role_filter_hides_missing_or_inaccessible_role(
+    permissions_client: tuple[AsyncClient, Permission], monkeypatch: pytest.MonkeyPatch,
+    override_management: Callable[[AuthorizationContext], None], role_permissions_context: AuthorizationContext,
+    group_key: PermissionGroup | None,
+) -> None:
+    """角色不在查看范围时，即使分组可能无结果，也先返回 404，不读取数量或绑定。"""
+    client, _ = permissions_client
+    override_management(role_permissions_context)
+    get_role = AsyncMock(return_value=None)
+    monkeypatch.setattr(role_repository, "get_role_detail", get_role)
+    role_id = new_entity_id("R")
+
+    params = {"role_id": role_id}
+    if group_key is not None:
+        params["group_key"] = group_key.value
+    response = await client.get("/api/v1/permissions/list", params=params)
+
+    assert response.status_code == 404
+    assert response.json()["code"] == 40401
+    assert get_role.await_args is not None
+    assert get_role.await_args.kwargs == {"current_user": role_permissions_context.user_info, "role_id": role_id}
+    cast(AsyncMock, permission_repository.count_live_permissions).assert_not_awaited()
+    cast(AsyncMock, permission_repository.list_live_permissions).assert_not_awaited()
+
+
+@pytest.mark.parametrize("is_active", [False, True], ids=("disabled-role", "enabled-role"))
+@pytest.mark.parametrize("locale", ["zh-CN", "en"])
+@pytest.mark.parametrize("group_key", [None, PermissionGroup.PERMISSIONS])
+async def test_permission_role_filter_forwards_page_and_keeps_metadata(
+    permissions_client: tuple[AsyncClient, Permission], monkeypatch: pytest.MonkeyPatch,
+    override_management: Callable[[AuthorizationContext], None], role_permissions_context: AuthorizationContext,
+    is_active: bool, locale: str, group_key: PermissionGroup | None,
+) -> None:
+    """角色、分组和分页一起传给仓储；角色停用不影响查看配置，展示语言不改变机器标识。"""
+    client, permission = permissions_client
+    override_management(role_permissions_context)
+    role = Role(id=new_entity_id("R"), key="target_role", level=10, is_active=is_active, deleted_at=None)
+    get_role = AsyncMock(return_value=role)
+    monkeypatch.setattr(role_repository, "get_role_detail", get_role)
+    count_permissions = AsyncMock(return_value=2)
+    monkeypatch.setattr(permission_repository, "count_live_permissions", count_permissions)
+
+    params = {"role_id": role.id, "page": "2", "page_size": "1"}
+    if group_key is not None:
+        params["group_key"] = group_key.value
+    response = await client.get(
+        "/api/v1/permissions/list", params=params, headers={"Accept-Language": locale},
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert (data["page"], data["page_size"], data["total"]) == (2, 1, 2)
+    assert len(data["items"]) == 1
+    item = data["items"][0]
+    spec = PERMISSION_CATALOG[PermissionKey.PERMISSIONS_READ]
+    assert item["id"] == permission.id
+    assert item["key"] == PermissionKey.PERMISSIONS_READ.value
+    assert item["group_key"] == PermissionGroup.PERMISSIONS.value
+    assert item["name"] == translate_for_locale(locale, spec.name)
+    assert item["description"] == get_permission_description(permission.key, locale=locale)
+    assert item["api_routes"] == [
+        {"method": "GET", "path": "/api/v1/permissions/detail"},
+        {"method": "GET", "path": "/api/v1/permissions/list"},
+    ]
+    assert get_role.await_args is not None
+    assert get_role.await_args.kwargs == {"current_user": role_permissions_context.user_info, "role_id": role.id}
+    assert count_permissions.await_args is not None
+    assert count_permissions.await_args.kwargs == {"role_id": role.id, "group_key": group_key}
+    list_permissions = cast(AsyncMock, permission_repository.list_live_permissions)
+    assert list_permissions.await_args is not None
+    assert list_permissions.await_args.kwargs == {
+        "offset": 1, "limit": 1, "role_id": role.id, "group_key": group_key,
+    }
+    assert permission.description == "Legacy English description"
+
+
+async def test_permission_role_filter_returns_empty_page_for_unbound_role(
+    permissions_client: tuple[AsyncClient, Permission], monkeypatch: pytest.MonkeyPatch,
+    override_management: Callable[[AuthorizationContext], None], role_permissions_context: AuthorizationContext,
+) -> None:
+    """角色可见但没有有效权限绑定时，返回空列表和零总数。"""
+    client, _ = permissions_client
+    override_management(role_permissions_context)
+    role_id = new_entity_id("R")
+    monkeypatch.setattr(role_repository, "get_role_detail", AsyncMock(return_value=Role(id=role_id)))
+    monkeypatch.setattr(permission_repository, "count_live_permissions", AsyncMock(return_value=0))
+    monkeypatch.setattr(permission_repository, "list_live_permissions", AsyncMock(return_value=()))
+
+    response = await client.get("/api/v1/permissions/list", params={"role_id": role_id})
+
+    assert response.status_code == 200
+    assert response.json()["data"] == {"items": [], "page": 1, "page_size": 20, "total": 0}
+
+
+async def test_permission_service_checks_role_read_before_query(
+    monkeypatch: pytest.MonkeyPatch, role_permissions_context: AuthorizationContext,
+) -> None:
+    """直接调用 Service 也不能跳过角色查看权检查，更不能先查角色再拒绝。"""
+    get_role = AsyncMock()
+    count_permissions = AsyncMock()
+    list_permissions = AsyncMock()
+    monkeypatch.setattr(role_repository, "get_role_detail", get_role)
+    monkeypatch.setattr(permission_repository, "count_live_permissions", count_permissions)
+    monkeypatch.setattr(permission_repository, "list_live_permissions", list_permissions)
+    current_user = replace(
+        role_permissions_context.user_info, permissions=frozenset({PermissionKey.PERMISSIONS_READ.value}),
+    )
+
+    with pytest.raises(AppError) as error:
+        await permission_service.list_permissions(
+            cast(AsyncSession, object()), current_user=current_user, page=1, page_size=20,
+            role_id=new_entity_id("R"), group_key=PermissionGroup.OTHER, permission_api_routes={},
+        )
+
+    assert error.value.status_code == 403
+    get_role.assert_not_awaited()
+    count_permissions.assert_not_awaited()
+    list_permissions.assert_not_awaited()
+
+
+@pytest.mark.parametrize("group_key", ["", "unknown", "USERS", "用户管理"])
+async def test_permission_group_filter_rejects_invalid_group_before_query(
+    permissions_client: tuple[AsyncClient, Permission], monkeypatch: pytest.MonkeyPatch, group_key: str,
+) -> None:
+    """分组参数只接受固定标识，空值、未知标识、大小写错误和展示名称都返回 422。"""
+    client, _ = permissions_client
+    get_role = AsyncMock()
+    monkeypatch.setattr(role_repository, "get_role_detail", get_role)
+
+    response = await client.get("/api/v1/permissions/list", params={"group_key": group_key})
+
+    assert response.status_code == 422
+    get_role.assert_not_awaited()
+    cast(AsyncMock, permission_repository.count_live_permissions).assert_not_awaited()
+    cast(AsyncMock, permission_repository.list_live_permissions).assert_not_awaited()
+
+
+@pytest.mark.parametrize(("group_key", "permission_key"), [
+    (PermissionGroup.PERMISSIONS, PermissionKey.PERMISSIONS_READ.value),
+    (PermissionGroup.USER_ROLES, PermissionKey.ROLES_BIND.value),
+    (PermissionGroup.OTHER, "roles:future"),
+])
+@pytest.mark.parametrize("locale", ["zh-CN", "en"])
+async def test_permission_group_filter_forwards_group_without_requiring_role_read(
+    permissions_client: tuple[AsyncClient, Permission], monkeypatch: pytest.MonkeyPatch,
+    group_key: PermissionGroup, permission_key: str, locale: str,
+) -> None:
+    """单独按分组查询只需目录查看权，分页与总数收到同一分组，语言只改变展示文案。"""
+    client, permission = permissions_client
+    permission.key = permission_key
+    get_role = AsyncMock()
+    monkeypatch.setattr(role_repository, "get_role_detail", get_role)
+    count_permissions = AsyncMock(return_value=2)
+    monkeypatch.setattr(permission_repository, "count_live_permissions", count_permissions)
+
+    response = await client.get(
+        "/api/v1/permissions/list", params={"group_key": group_key.value, "page": 2, "page_size": 1},
+        headers={"Accept-Language": locale},
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert (data["page"], data["page_size"], data["total"]) == (2, 1, 2)
+    assert len(data["items"]) == 1
+    item = data["items"][0]
+    assert item["key"] == permission_key
+    assert item["group_key"] == group_key.value
+    assert item["group_name"] == translate_for_locale(locale, PERMISSION_GROUP_NAMES[group_key])
+    get_role.assert_not_awaited()
+    assert count_permissions.await_args is not None
+    assert count_permissions.await_args.kwargs == {"role_id": None, "group_key": group_key}
+    list_permissions = cast(AsyncMock, permission_repository.list_live_permissions)
+    assert list_permissions.await_args is not None
+    assert list_permissions.await_args.kwargs == {
+        "offset": 1, "limit": 1, "role_id": None, "group_key": group_key,
+    }
+
+
+async def test_permission_group_filter_returns_empty_page_when_no_match(
+    permissions_client: tuple[AsyncClient, Permission], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """合法分组没有匹配项时返回正常空页，不回退到完整目录。"""
+    client, _ = permissions_client
+    count_permissions = AsyncMock(return_value=0)
+    list_permissions = AsyncMock(return_value=())
+    monkeypatch.setattr(permission_repository, "count_live_permissions", count_permissions)
+    monkeypatch.setattr(permission_repository, "list_live_permissions", list_permissions)
+
+    response = await client.get("/api/v1/permissions/list", params={"group_key": PermissionGroup.PROJECTS.value})
+
+    assert response.status_code == 200
+    assert response.json()["data"] == {"items": [], "page": 1, "page_size": 20, "total": 0}
+    assert count_permissions.await_args is not None
+    assert count_permissions.await_args.kwargs == {"role_id": None, "group_key": PermissionGroup.PROJECTS}
+    assert list_permissions.await_args is not None
+    assert list_permissions.await_args.kwargs == {
+        "offset": 0, "limit": 20, "role_id": None, "group_key": PermissionGroup.PROJECTS,
+    }

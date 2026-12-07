@@ -19,6 +19,8 @@
 # 2026/10/19    XTN       V1.010        精简权限查询注释，保留查询条件和权限要求
 # 2026/10/24    XTN       V1.011        共用权限响应转换，简化列表变量及查询步骤说明
 # 2026/11/28    XTN       V1.012        目录统一返回名称、分组和启动时收集的关联接口
+# 2026/12/07    XTN       V1.013        按可查看角色筛选已绑定权限，计数与分页共用条件
+# 2026/12/07    XTN       V1.014        分组筛选与角色筛选共用分页和总数条件
 # --------------------------------------------------------------------------------------------------
 
 
@@ -26,6 +28,7 @@ from collections.abc import Mapping
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.access.authorization import UserInfo
 from app.core.access.permissions import (
     PERMISSION_CATALOG,
     PERMISSION_GROUP_NAMES,
@@ -34,12 +37,13 @@ from app.core.access.permissions import (
     PermissionSpec,
     get_permission_description,
 )
-from app.core.exceptions import not_found_404
+from app.core.exceptions import forbidden_403, not_found_404
 from app.core.i18n.language import DEFAULT_LOCALE
 from app.core.i18n.messages import translate_for_locale
 from app.core.response import PageResponse
 from app.models.postgres.permission import Permission
 from app.repositories.postgres.permission_repository import permission_repository
+from app.repositories.postgres.role_repository import role_repository
 from app.schemas.permission import PermissionApiRouteResponse, PermissionResponse
 
 
@@ -91,31 +95,52 @@ class PermissionService:
         )
 
     async def list_permissions(self, session: AsyncSession, *,
+                               current_user: UserInfo,
                                page: int,
                                page_size: int,
                                permission_api_routes: Mapping[str, tuple[tuple[str, str], ...]],
+                               role_id: str | None = None,
+                               group_key: PermissionGroup | None = None,
                                locale: str = DEFAULT_LOCALE
                                ) -> PageResponse[PermissionResponse]:
         """
             分页查询权限列表和总数。
             需要 permissions:read；能查看权限目录不代表拥有目录中的权限。
+            按角色查询时还需 roles:read，并且只能查看自己有权查看的未删除角色。
 
         :param session: 调用方管理生命周期的 PostgreSQL 异步会话。
+        :param current_user: 已通过目录查询权限检查的当前用户，用于限制角色查看范围。
         :param page: 从 1 开始的页码，已通过接口范围校验。
         :param page_size: 每页条数，已通过接口上限校验。
         :param permission_api_routes: 本应用启动时收集的权限与接口对应关系，不在查询期间重新扫描。
+        :param role_id: 只查该角色未解绑的权限；None 不限角色，停用角色仍可查看配置。
+        :param group_key: 只查该业务分组；None 不限分组，与角色条件同时生效。
         :param locale: 接口已协商的响应语言；直接调用时默认中文。
         :return: 当前页权限列表、页码、每页条数和未删除权限总数。
+        :raises AppError: 按角色查询时缺少角色查看权限，或角色不存在、已删除、不可见。
         """
-        # 1. 查未删除权限的总数和当前页，例如第 3 页、每页 20 条，先跳过 40 条。
+        # 1. 按角色查询会暴露角色配置，先查角色查看权限，再确认目标是否可见。
+        if role_id is not None:
+            if PermissionKey.ROLES_READ.value not in current_user.permissions:
+                raise forbidden_403("missing_required_permission")
+            role = await role_repository.get_role_detail(
+                session, current_user=current_user, role_id=role_id,
+            )
+            if role is None:
+                raise not_found_404("role_not_found")
+        # 2. 总数和当前页使用相同的角色、分组条件；都不传时查询完整未删除目录。
         offset = (page - 1) * page_size
-        total_permissions = await permission_repository.count_live_permissions(session)
+        total_permissions = await permission_repository.count_live_permissions(
+            session, role_id=role_id, group_key=group_key,
+        )
         permissions = await permission_repository.list_live_permissions(
             session,
             offset=offset,
             limit=page_size,
+            role_id=role_id,
+            group_key=group_key,
         )
-        # 2. 每条权限按相同规则整理字段和语言。
+        # 3. 每条权限按相同规则整理字段和语言。
         permission_responses = [
             self._build_permission_response(
                 permission,
@@ -124,7 +149,7 @@ class PermissionService:
             )
             for permission in permissions
         ]
-        # 3. 带上分页信息返回，当前页没有权限时列表为空。
+        # 4. 带上分页信息返回；筛选无结果或超出最后一页时列表为空。
         return PageResponse(
             items=permission_responses,
             page=page,

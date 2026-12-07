@@ -33,6 +33,9 @@
 # 2026/11/26    XTN       V1.024        测试使用字符串业务 ID，并明确查询与筛选替身类型
 # 2026/11/27    XTN       V1.025        管理员查询夹具按普通自定义角色标记，不再使用系统身份
 # 2026/11/28    XTN       V1.026        权限目录查询带上展示字段和已收集的关联接口，不改变 SQL 范围
+# 2026/12/07    XTN       V1.027        角色列表按等级从高到低排序，验证同级顺序、分页和查看范围
+# 2026/12/07    XTN       V1.028        权限目录支持角色筛选，验证绑定、解绑和计数分页范围
+# 2026/12/07    XTN       V1.029        权限分组与角色条件组合查询，验证显式分组和其他权限
 # --------------------------------------------------------------------------------------------------
 
 """权限查询与软解绑的隔离范围验证。"""
@@ -65,6 +68,7 @@ from app.models.postgres.permission import Permission
 from app.models.postgres.rbac_state import RbacState
 from app.models.postgres.role import Role
 from app.models.postgres.user import User
+from app.repositories.postgres.permission_repository import permission_repository
 from app.repositories.postgres.rbac_state_repository import rbac_state_repository
 from app.repositories.postgres.role_repository import role_repository
 from app.repositories.postgres.user_repository import UserPermissions, user_repository
@@ -1010,7 +1014,8 @@ class _RoleFilters(TypedDict, total=False):
         ({"key": "a-reader"}, ("R-reader",)),
         ({"key": "A-reader"}, ()),
         ({"key": "reader"}, ()),
-        ({"name": "100%_"}, ("R-reader", "R-disabled")),
+        ({"name": "100%_"}, ("R-disabled", "R-reader")),
+        ({"name": "Reader"}, ("R-underscore", "R-escape", "R-percent", "R-reader")),
         ({"name": "path/"}, ("R-escape",)),
         ({"is_active": False}, ("R-disabled",)),
         ({"is_system": True, "key": "user"}, ("R-system",)),
@@ -1033,8 +1038,8 @@ async def test_role_filters_execute_with_the_same_count_and_page_scope(
 
     :param super_admin: True 使用超级管理员，False 使用只能向下查看的普通管理员。
     :param filters: 本次传给角色列表的筛选组合，未传项沿用业务默认值。
-    :param expected_ids: 当前用户在筛选下能看到的完整角色 ID，按角色编码排序。
-    :return: 无返回值；同范围总数、稳定分页和转义后的名称匹配必须正确。
+    :param expected_ids: 当前用户在筛选下能看到的完整角色 ID，等级从高到低，同级按编码排序。
+    :return: 无返回值；等级排序、同级顺序、同范围总数、分页和名称匹配必须正确。
     """
     current_user = UserInfo.build(
         user_id="U-current", user_is_active=True, user_is_protected=False,
@@ -1062,7 +1067,7 @@ async def test_role_filters_execute_with_the_same_count_and_page_scope(
     page_query = scalars.await_args.args[0]
     count_scope = count_query.get_final_froms()[0].element
     assert count_scope.whereclause.compare(page_query.whereclause)
-    assert "ORDER BY roles.key, roles.id" in str(page_query.compile())
+    assert "ORDER BY roles.level DESC, roles.key, roles.id" in str(page_query.compile())
     with closing(sqlite3.connect(":memory:")) as database:
         for query, expected in (
             (count_query, [(len(expected_ids),)]),
@@ -1078,15 +1083,15 @@ async def test_role_filters_execute_with_the_same_count_and_page_scope(
     [
         (0, "user", False, (), ()),
         (500, "admin", False,
-         ("R-reader", "R-disabled", "R-percent", "R-underscore", "R-escape", "R-system"), ("R-deleted",)),
+         ("R-underscore", "R-escape", "R-percent", "R-disabled", "R-reader", "R-system"), ("R-deleted",)),
         (1000, "super_admin", True,
-         ("R-reader", "R-peer", "R-disabled", "R-percent", "R-underscore", "R-escape", "R-higher",
-          "R-protected", "R-super", "R-system"),
-         ("R-deleted-peer", "R-deleted-protected", "R-deleted", "R-deleted-super")),
+         ("R-super", "R-higher", "R-peer", "R-protected", "R-underscore", "R-escape", "R-percent",
+          "R-disabled", "R-reader", "R-system"),
+         ("R-deleted-super", "R-deleted-peer", "R-deleted-protected", "R-deleted")),
         (500, "super_admin", False,
-         ("R-reader", "R-disabled", "R-percent", "R-underscore", "R-escape", "R-system"), ("R-deleted",)),
+         ("R-underscore", "R-escape", "R-percent", "R-disabled", "R-reader", "R-system"), ("R-deleted",)),
         (500, "custom", True,
-         ("R-reader", "R-disabled", "R-percent", "R-underscore", "R-escape", "R-system"), ("R-deleted",)),
+         ("R-underscore", "R-escape", "R-percent", "R-disabled", "R-reader", "R-system"), ("R-deleted",)),
     ],
     ids=("zero-level", "admin", "super-admin", "name-only", "flag-only"),
 )
@@ -1124,9 +1129,9 @@ async def test_role_list_visibility_and_detail_keep_their_deletion_scopes(
     detail_query = scalar.await_args.args[0].with_only_columns(Role.id)
     with closing(sqlite3.connect(":memory:")) as database:
         for query, expected in (
-            (role_query.order_by(Role.key, Role.id), [(role_id,) for role_id in expected_ids]),
+            (role_query.order_by(Role.level.desc(), Role.key, Role.id), [(role_id,) for role_id in expected_ids]),
             (select(func.count()).select_from(role_query.subquery()), [(len(expected_ids),)]),
-            (role_query.order_by(Role.key, Role.id).offset(1).limit(2),
+            (role_query.order_by(Role.level.desc(), Role.key, Role.id).offset(1).limit(2),
              [(role_id,) for role_id in expected_ids[1:3]]),
             (detail_query, []),
         ):
@@ -1186,7 +1191,12 @@ async def test_permission_count_and_page_exclude_soft_deleted_entries() -> None:
     scalars = AsyncMock(return_value=SimpleNamespace(all=lambda: []))
     session = cast(AsyncSession, SimpleNamespace(scalar=scalar, scalars=scalars))
 
-    page = await permission_service.list_permissions(session, page=2, page_size=20, permission_api_routes={})
+    current_user = UserInfo.build(
+        user_id=new_entity_id("U"), user_is_active=True, user_is_protected=False, roles=(),
+    )
+    page = await permission_service.list_permissions(
+        session, current_user=current_user, page=2, page_size=20, permission_api_routes={},
+    )
 
     assert page.items == []
     assert (page.page, page.page_size, page.total) == (2, 20, 3)
@@ -1199,6 +1209,78 @@ async def test_permission_count_and_page_exclude_soft_deleted_entries() -> None:
     assert "ORDER BY permissions.key, permissions.id" in str(page_statement.compile())
     assert page_statement.compile().params["param_1"] == 20
     assert page_statement.compile().params["param_2"] == 20
+
+
+_PERMISSION_ROLE_FILTER_FIXTURE_SQL = """
+    WITH permissions(id, key, description, deleted_at, deleted_by_user_id) AS (VALUES
+        ('P-read', 'projects:read', 'Read', NULL, NULL),
+        ('P-update', 'projects:update', 'Update', NULL, NULL),
+        ('P-unbound', 'users:read', 'Unbound', NULL, NULL),
+        ('P-role-bind', 'roles:bind', 'Bind roles to users', NULL, NULL),
+        ('P-future', 'roles:future', 'Unknown permission', NULL, NULL),
+        ('P-other', 'roles:read', 'Other role', NULL, NULL),
+        ('P-deleted', 'users:delete', 'Deleted', '2026-12-01', NULL)
+    ), role_permissions(id, role_id, permission_id, deleted_at) AS (VALUES
+        ('RP-old-read', 'R-first', 'P-read', '2026-12-01'),
+        ('RP-read', 'R-first', 'P-read', NULL),
+        ('RP-update', 'R-first', 'P-update', NULL),
+        ('RP-unbound', 'R-first', 'P-unbound', '2026-12-01'),
+        ('RP-deleted', 'R-first', 'P-deleted', NULL),
+        ('RP-other', 'R-second', 'P-other', NULL),
+        ('RP-role-bind', 'R-first', 'P-role-bind', NULL),
+        ('RP-future', 'R-first', 'P-future', NULL)
+    )
+"""
+
+
+@pytest.mark.parametrize(("role_id", "group_key", "expected_ids"), [
+    (None, None, ("P-read", "P-update", "P-role-bind", "P-future", "P-other", "P-unbound")),
+    ("R-first", None, ("P-read", "P-update", "P-role-bind", "P-future")),
+    ("R-second", None, ("P-other",)),
+    ("R-empty", None, ()),
+    (None, PermissionGroup.PROJECTS, ("P-read", "P-update")),
+    ("R-first", PermissionGroup.PROJECTS, ("P-read", "P-update")),
+    (None, PermissionGroup.USER_ROLES, ("P-role-bind",)),
+    ("R-first", PermissionGroup.USER_ROLES, ("P-role-bind",)),
+    (None, PermissionGroup.ROLES, ("P-other",)),
+    ("R-first", PermissionGroup.ROLES, ()),
+    (None, PermissionGroup.OTHER, ("P-future",)),
+    ("R-first", PermissionGroup.OTHER, ("P-future",)),
+    ("R-second", PermissionGroup.OTHER, ()),
+    (None, PermissionGroup.USERS, ("P-unbound",)),
+    ("R-first", PermissionGroup.USERS, ()),
+    (None, PermissionGroup.PERMISSIONS, ()),
+])
+async def test_permission_role_filter_count_and_pages_use_only_live_bindings(
+    role_id: str | None, group_key: PermissionGroup | None, expected_ids: tuple[str, ...],
+) -> None:
+    """
+        执行真实权限查询 SQL，检查角色和分组组合、历史解绑、权限删除和分页总数。
+
+    :return: 无返回值；全目录与不同角色的查询范围正确，重新绑定不会重复返回权限。
+    """
+    scalar = AsyncMock(return_value=len(expected_ids))
+    scalars = AsyncMock(return_value=SimpleNamespace(all=lambda: []))
+    session = cast(AsyncSession, SimpleNamespace(scalar=scalar, scalars=scalars))
+    assert await permission_repository.count_live_permissions(
+        session, role_id=role_id, group_key=group_key,
+    ) == len(expected_ids)
+    assert await permission_repository.list_live_permissions(
+        session, offset=1, limit=1, role_id=role_id, group_key=group_key,
+    ) == ()
+    assert scalar.await_args is not None and scalars.await_args is not None
+    count_query = scalar.await_args.args[0]
+    page_query = scalars.await_args.args[0]
+    count_scope = count_query.get_final_froms()[0].element
+    assert count_scope.whereclause.compare(page_query.whereclause)
+    with closing(sqlite3.connect(":memory:")) as database:
+        for query, expected in (
+            (count_query, [(len(expected_ids),)]),
+            (page_query.with_only_columns(Permission.id), [(item,) for item in expected_ids[1:2]]),
+            (page_query.with_only_columns(Permission.id).offset(0).limit(200), [(item,) for item in expected_ids]),
+        ):
+            sql = str(query.compile(dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True}))
+            assert database.execute(_PERMISSION_ROLE_FILTER_FIXTURE_SQL + sql).fetchall() == expected
 
 
 @pytest.mark.parametrize("found", [True, False])

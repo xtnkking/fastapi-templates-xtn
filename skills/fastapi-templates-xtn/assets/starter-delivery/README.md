@@ -187,6 +187,13 @@ API 版本前缀只在 `api/v1/router.py` 声明；权限策略和限流规则�
 权限列表和详情返回 `id`、`key`、`name`、`group_key`、`group_name`、`description` 和
 `api_routes`。关联接口从实际路由的权限依赖在启动时收集，查询时读取内存，不手工维护路径。
 `api_routes` 为空只表示没有明确要求该权限的 HTTP 入口，不表示权限无效。
+`GET /api/v1/permissions/list` 支持 `page`、`page_size` 和可选的 `role_id`、`group_key`。
+两个筛选都不传时查询完整目录；传入角色后只查其未解绑、未删除的权限，分页总数也按此筛选。
+按角色查询还需 `roles:read`，角色须在自己的查看范围内；不存在、已删除或不可见时
+统一返回 404。停用角色仍可查看配置，没有绑定权限时返回空列表和总数 0。
+`group_key` 传固定分组标识，例如 `users`、`roles`、`user_roles`；分组和角色条件需同时满足。
+分组读取统一目录中的定义，未登记权限归入 `other`；不存在的分组返回 422。
+例如 `GET /api/v1/permissions/list?group_key=users&page=1&page_size=20` 只查用户管理分组。
 拥有某项管理权限后，仍需通过目标等级和可见范围检查，不能据此操作所有用户或角色。
 模型与请求响应字段旁说明取值含义；Service 注释说明检查和修改的顺序；Repository
 注释说明查哪些数据、查不到意味着什么，以及由谁提交事务。

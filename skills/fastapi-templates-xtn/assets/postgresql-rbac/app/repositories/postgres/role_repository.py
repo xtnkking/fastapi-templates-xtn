@@ -21,6 +21,7 @@
 # 2026/10/26    XTN       V1.012        用户角色权限信息类型统一命名为 UserInfo
 # 2026/10/26    XTN       V1.013        角色列表支持业务筛选及软删除记录，列表总数沿用相同条件
 # 2026/10/26    XTN       V1.014        简化唯一角色读取和权限绑定行锁，按查询加锁解绑整理方法
+# 2026/12/07    XTN       V1.015        角色列表按等级从高到低排序，同等级按编码和 ID 排列
 # --------------------------------------------------------------------------------------------------
 
 
@@ -117,6 +118,7 @@ class RoleRepository:
                          ) -> tuple[tuple[Role, ...], int]:
         """
             按筛选条件查询当前用户有权查看的角色，返回当前页和相同条件的总数。
+            等级高的排在前面；等级相同时按角色编码、ID 升序排列，再分页。
 
         :param session: 调用方管理生命周期和事务的 PostgreSQL 异步会话。
         :param current_user: 当前操作者的完整权限信息，用于限制可见目标。
@@ -146,10 +148,10 @@ class RoleRepository:
         # 2. 总数从同一份查询计算，避免与列表条件不同或泄露隐藏角色数量。
         role_count_query = select(func.count()).select_from(role_query.subquery())
         total_roles = await session.scalar(role_count_query)
-        # 3. 固定排序后由数据库分页，不先读取全表。
+        # 3. 等级高的排在前面；同等级按编码和 ID 排好，再由数据库分页。
         role_page_query = (
             role_query
-            .order_by(Role.key, Role.id)
+            .order_by(Role.level.desc(), Role.key, Role.id)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )

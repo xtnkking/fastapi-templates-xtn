@@ -492,7 +492,7 @@ The baseline has at least these thirteen protected endpoints:
 
 | Method | Path | Required capability | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/permissions/list` | `permissions:read` | Permission list |
+| `GET` | `/api/v1/permissions/list` | `permissions:read`; also `roles:read` when filtering by `role_id` | Permission list, optionally limited to a visible role's bindings |
 | `GET` | `/api/v1/permissions/detail?permission_id=<id>` | `permissions:read` | Permission detail |
 | `GET` | `/api/v1/roles/list` | `roles:read` | Filtered visible-role list; `super_admin` sees all in the selected deletion state |
 | `GET` | `/api/v1/roles/detail?role_id=<id>` | `roles:read` | Visible role detail including `version` |
@@ -541,6 +541,23 @@ as high as the caller's. No effective roles means level `0`, so a non-super-admi
 caller at level `0` has no lower users to inspect. Keep this SQL predicate shared
 by list, count, search and detail; do not fetch users and filter them in Python.
 
+`GET /api/v1/permissions/list` accepts `page`, `page_size` and optional `role_id`
+and `group_key`. Without either filter it returns the non-deleted permission
+directory. With a role ID,
+check `roles:read` before looking up the role, then reuse the role-detail visibility
+query. Missing, deleted and concealed roles return the same 404; visible disabled
+roles remain readable. List rows and `total` use the same role filter and exclude
+unbound relationships and deleted permissions. A role with no permissions returns
+an empty list and `total=0`; matching permissions retain `key`, `id` ascending order
+before pagination. This reads bindings without granting or changing permissions.
+
+`group_key` accepts the existing `PermissionGroup` values; invalid or empty values
+return 422. Filter by `PERMISSION_CATALOG`'s explicit group assignment rather than
+the permission-key prefix: `roles:bind` belongs to `user_roles`, while unregistered
+permissions belong to `other`. Apply group and role filters together with AND in
+both the count and page queries, before pagination. A valid group with no matching
+permissions returns an empty list and `total=0`; grouping adds no authorization.
+
 `GET /api/v1/roles/list` keeps the existing `roles:read` capability and accepts
 optional exact `role_id` and `key` filters, plus a `name` substring filter.
 Treat `%` and `_` in `name` as literal characters, not SQL wildcards. Optional
@@ -553,6 +570,9 @@ super-administrator roles; the super administrator sees every role in the
 selected deletion state. For example,
 `/api/v1/roles/list?name=audit&is_active=true&is_system=false` selects enabled
 non-system roles whose names contain `audit`, within that visibility range.
+
+Sort matching roles by `level` descending, then `key` and `id` ascending before
+pagination. Higher-level roles appear first; equal-level roles keep a fixed order.
 
 Deleted-role list entries contain basic role information and `permissions=[]`;
 do not load old grants. Role detail and ordinary role operations continue to

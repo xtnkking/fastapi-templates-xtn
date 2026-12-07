@@ -28,6 +28,8 @@
 # 2026/10/19    XTN       V2.011        权限查询 ID 校验统一从公共模型导入
 # 2026/10/22    XTN       V2.012        权限目录业务显式选择管理额度，与权限要求分开
 # 2026/11/28    XTN       V2.013        列表和详情返回业务分组、名称及启动时收集的关联接口
+# 2026/12/07    XTN       V2.014        权限列表支持按可查看角色筛选已绑定权限
+# 2026/12/07    XTN       V2.015        权限列表支持业务分组，可与角色条件一起筛选
 # --------------------------------------------------------------------------------------------------
 
 
@@ -37,13 +39,13 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.access.authorization import AuthorizationContext
-from app.core.access.permissions import PermissionKey
+from app.core.access.permissions import PermissionGroup, PermissionKey
 from app.core.i18n.language import locale_for_request
 from app.core.i18n.messages import MessageKey
 from app.core.response import ApiResponse, PageResponse, api_response
 from app.db.postgres_db import get_postgres_session
 from app.dependencies.permission import require_permission
-from app.schemas.common import PermissionId
+from app.schemas.common import PermissionId, RoleId
 from app.schemas.permission import PermissionResponse
 from app.services.permission_service import permission_service
 
@@ -60,28 +62,43 @@ PermissionReadContext = Annotated[
 
 @router.get("/list", response_model=ApiResponse[PageResponse[PermissionResponse]])
 async def list_permissions(request: Request,
-                           _context: PermissionReadContext,
+                           context: PermissionReadContext,
                            db: Annotated[AsyncSession, Depends(get_postgres_session)],
                            page: Annotated[int, Query(ge=1, description="页码，从 1 开始；默认第 1 页。")] = 1,
-                           page_size: Annotated[int, Query(ge=1, le=200, description="每页条数，默认 20 条。")] = 20
+                           page_size: Annotated[int, Query(ge=1, le=200, description="每页条数，默认 20 条。")] = 20,
+                           role_id: Annotated[RoleId | None, Query(
+                               description="只查该角色已绑定的权限；需有角色查看权限。不传则不限角色。",
+                           )] = None,
+                           group_key: Annotated[PermissionGroup | None, Query(
+                               description=(
+                                   "权限分组标识，例如 users、roles、user_roles；"
+                                   "不传则不限分组，可与 role_id 一起筛选。"
+                               ),
+                           )] = None
                            ) -> ApiResponse[PageResponse[PermissionResponse]]:
     """
-        分页读取未删除权限，返回名称、分组、说明及实际关联接口。
+        按角色和业务分组分页读取未删除权限，返回名称、分组、说明及实际关联接口。
         访问条件：已登录且账号可用。
         所需权限：permissions:read（查看系统权限目录）；普通 user 角色默认没有此权限。
+        其他要求：传 role_id 时还需 roles:read（查看角色）；角色必须存在、未删除且在当前用户的查看范围内。
 
     :param request: 当前 HTTP 请求，用于读取服务资源和关联响应请求 ID。
-    :param _context: 用于完成该接口准确权限检查的上下文，函数体不重复使用。
+    :param context: 已通过目录查询权限检查的当前用户，用于限制角色查看范围。
     :param db: FastAPI 为本次查询注入的 PostgreSQL 会话；请求结束自动关闭，不在接口提交事务。
     :param page: 从 1 开始的页码。
     :param page_size: 每页条数，HTTP 接口限制在 1 至 200。
+    :param role_id: 只查该角色未解绑的权限；None 不限角色，停用角色仍可查看配置。
+    :param group_key: 权限分组标识；None 不限分组，与 role_id 同传时须同时满足两个条件。
     :return: 包含权限条目、页码、每页条数和总数的统一响应。
     """
     # 权限已通过；把本应用启动时收集的接口目录交给服务，不在请求期间扫描路由。
     data = await permission_service.list_permissions(
         db,
+        current_user=context.user_info,
         page=page,
         page_size=page_size,
+        role_id=role_id,
+        group_key=group_key,
         permission_api_routes=request.app.state.permission_api_routes,
         locale=locale_for_request(request),
     )

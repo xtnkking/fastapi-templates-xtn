@@ -199,9 +199,12 @@ class PermissionService:
     """
 
     async def list_permissions(self, session: AsyncSession, *,
+                               current_user: UserInfo,
                                page: int,
                                page_size: int,
                                permission_api_routes: Mapping[str, tuple[tuple[str, str], ...]],
+                               role_id: str | None = None,
+                               group_key: PermissionGroup | None = None,
                                locale: str = DEFAULT_LOCALE
                                ) -> PageResponse[PermissionResponse]:
         """
@@ -209,21 +212,38 @@ class PermissionService:
             入口必须已检查 permissions:read（查看权限目录）。
 
         :param session: 调用方管理生命周期的 PostgreSQL 异步会话。
+        :param current_user: 已通过目录查询权限检查的当前用户，用于限制角色查看范围。
         :param page: 从 1 开始且已通过范围校验的页码。
         :param page_size: 已通过接口上限校验的每页条数。
         :param permission_api_routes: 启动时已整理好的权限与接口映射，本次只读取，不重新扫描路由。
+        :param role_id: 只查该角色未解绑的权限；None 不限角色。
+        :param group_key: 只查该业务分组；None 不限分组，与角色条件同时生效。
         :param locale: 接口通过 locale_for_request(request) 协商的展示语言，直接调用时默认中文。
         :return: 当前页权限列表、页码、每页条数和未删除权限总数。
+        :raises AppError: 按角色查询时缺少角色查看权限，或角色不存在、已删除、不可见。
         """
-        # 1. 页码换算为跳过的记录数；列表和计数采用同一未删除范围。
+        # 1. 按角色查询前，先检查角色查看权限和目标范围。
+        if role_id is not None:
+            if PermissionKey.ROLES_READ.value not in current_user.permissions:
+                raise forbidden_403("missing_required_permission")
+            role = await role_repository.get_role_detail(
+                session, current_user=current_user, role_id=role_id,
+            )
+            if role is None:
+                raise not_found_404("role_not_found")
+        # 2. 页码换算为跳过的记录数；列表和计数采用相同的角色、分组条件。
         offset = (page - 1) * page_size
-        total_permissions = await permission_repository.count_live_permissions(session)
+        total_permissions = await permission_repository.count_live_permissions(
+            session, role_id=role_id, group_key=group_key,
+        )
         permissions = await permission_repository.list_live_permissions(
             session,
             offset=offset,
             limit=page_size,
+            role_id=role_id,
+            group_key=group_key,
         )
-        # 2. 共用字段转换，把名称、分组和已收集的关联接口一起放入结果。
+        # 3. 共用字段转换，把名称、分组和已收集的关联接口一起放入结果。
         permission_responses = [
             self._build_permission_response(
                 permission,
@@ -232,7 +252,7 @@ class PermissionService:
             )
             for permission in permissions
         ]
-        # 3. 带上分页信息返回，当前页没有权限时列表为空。
+        # 4. 带上分页信息返回，当前页没有权限时列表为空。
         return PageResponse(
             items=permission_responses,
             page=page,
