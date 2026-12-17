@@ -15,8 +15,11 @@
 # 2026/10/10    XTN       V1.006        权限目录条目继承统一响应基类
 # 2026/10/19    XTN       V1.007        权限 ID 校验类型统一从公共模型导入
 # 2026/11/28    XTN       V1.008        权限目录返回名称、业务分组和实际关联接口
+# 2026/12/17    XTN       V1.009        权限列表和详情返回记录创建时间及最近更新时间
 # --------------------------------------------------------------------------------------------------
 
+
+from datetime import datetime
 
 from pydantic import Field
 
@@ -47,3 +50,5 @@ class PermissionResponse(ResponseBase):
     api_routes: tuple[PermissionApiRouteResponse, ...] = Field(
         description="入口明确要求这项权限的接口；启动时自动收集，没有 HTTP 入口时为空数组。",
     )
+    created_at: datetime = Field(description="权限记录创建时间，返回带时区的 ISO 8601 时间。")
+    updated_at: datetime = Field(description="权限记录最近修改时间，返回带时区的 ISO 8601 时间；新建时等于创建时间。")

@@ -38,6 +38,8 @@
 # 2026/11/27    XTN       V2.027        登录失败的双语提示给出操作指引并保持统一错误结构
 # 2026/11/27    XTN       V2.028        登录失败求助文案改为联系平台
 # 2026/11/27    XTN       V2.029        登录失败提示不再假设用户忘记密码
+# 2026/12/17    XTN       V2.030        用户写入响应快照补齐创建和更新时间
+# 2026/12/17    XTN       V2.031        角色响应测试夹具补齐创建及更新时间
 # --------------------------------------------------------------------------------------------------
 
 import json
@@ -1081,6 +1083,8 @@ async def test_role_delete_uses_the_committed_service_snapshot(
             is_protected=False,
             permissions=("projects:read",),
             version=8,
+            created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC),
             deleted_at=datetime.now(UTC),
         ),
     )
@@ -1155,6 +1159,8 @@ async def test_user_write_routes_use_service_transaction_snapshots(
         effective_role_ids=(role_id,),
         role_level=10,
         effective_permissions=(PermissionKey.PROJECTS_READ.value,),
+        created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC),
     )
     role_response = UserRoleResponse(user=active_user)
     disabled_user = active_user.model_copy(

@@ -21,6 +21,7 @@
 # 2026/11/28    XTN       V1.012        目录统一返回名称、分组和启动时收集的关联接口
 # 2026/12/07    XTN       V1.013        按可查看角色筛选已绑定权限，计数与分页共用条件
 # 2026/12/07    XTN       V1.014        分组筛选与角色筛选共用分页和总数条件
+# 2026/12/17    XTN       V1.015        权限列表和详情直接带上已查询记录的创建和更新时间
 # --------------------------------------------------------------------------------------------------
 
 
@@ -64,7 +65,7 @@ class PermissionService:
         :param permission: 已查询到的权限记录。
         :param permission_api_routes: 启动时按权限整理的接口方法和完整路径；没有关联时返回空数组。
         :param locale: 接口已协商的响应语言。
-        :return: 权限标识、对应语言的名称与分组、用途说明和关联接口。
+        :return: 权限标识、名称与分组、用途说明、关联接口，以及记录的创建和更新时间。
         """
         # 1. 从统一目录读取名称和分组；尚未登记的权限用原标识作名称，放入“其他”。
         permission_spec: PermissionSpec | None
@@ -79,7 +80,7 @@ class PermissionService:
             PermissionApiRouteResponse(method=method, path=path)
             for method, path in permission_api_routes.get(permission.key, ())
         )
-        # 3. 名称和分组跟随请求语言；未知权限的说明保留数据库原文。
+        # 3. 名称和分组跟随请求语言；记录时间直接使用已查询的值，不再查库。
         return PermissionResponse(
             id=permission.id,
             key=permission.key,
@@ -92,6 +93,8 @@ class PermissionService:
                 locale=locale,
             ),
             api_routes=api_routes,
+            created_at=permission.created_at,
+            updated_at=permission.updated_at,
         )
 
     async def list_permissions(self, session: AsyncSession, *,
@@ -170,7 +173,7 @@ class PermissionService:
         :param permission_id: 要查询的权限业务 ID。
         :param permission_api_routes: 本应用启动时收集的权限与接口对应关系，没有 HTTP 入口时对应空数组。
         :param locale: 接口已协商的响应语言；直接调用时默认中文。
-        :return: 权限 ID、标识、名称、业务分组、说明和关联接口。
+        :return: 权限 ID、标识、名称、分组、说明、关联接口，以及记录的创建和更新时间。
         :raises AppError: 权限不存在或已经软删除。
         """
         # 1. 按 ID 查询未删除的权限。

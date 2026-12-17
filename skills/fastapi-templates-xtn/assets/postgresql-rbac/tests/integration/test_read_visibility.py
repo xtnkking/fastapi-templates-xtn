@@ -9,6 +9,7 @@
 # 2026/09/29    XTN       V1.000        补充文件职责并改用普通类型别名写法
 # 2026/10/10    XTN       V1.001        对齐统一用户标识与当前用户命名
 # 2026/10/15    XTN       V1.002        移除用户权限版本并保留登录撤销与实时授权验证
+# 2026/12/17    XTN       V1.003        用户资料字段断言纳入创建及更新时间
 # --------------------------------------------------------------------------------------------------
 
 from collections.abc import Awaitable, Callable
@@ -233,13 +234,15 @@ async def test_disabled_roles_remain_assigned_but_do_not_contribute_authority(cl
     assert response.status_code == 200
     data = response.json()["data"]
     assert set(data) == {
-        "id",
+        "user_id",
         "user_name",
         "is_active",
         "bound_role_ids",
         "effective_role_ids",
         "role_level",
         "effective_permissions",
+        "created_at",
+        "updated_at",
     }
     assert set(data["bound_role_ids"]) == {
         str(world.roles["user"].id),

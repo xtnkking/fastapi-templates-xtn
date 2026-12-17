@@ -16,6 +16,7 @@
 # 2026/10/15    XTN       V1.007        移除用户权限版本字段与约束，保留登录撤销版本
 # 2026/10/15    XTN       V1.008        角色关系使用绑定操作人和绑定时间字段，补齐直白说明
 # 2026/11/26    XTN       V1.009        用户名列长度及检查约束引用统一规则
+# 2026/12/17    XTN       V1.010        用户记录统一维护更新时间，并在写入后直接取得数据库时间
 # --------------------------------------------------------------------------------------------------
 
 
@@ -26,6 +27,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    FetchedValue,
     ForeignKey,
     Index,
     String,
@@ -48,6 +50,8 @@ class User(Base):
 
     # 账号实体所在表；角色归属保存在下方 UserRole，不通过此表新增管理员标志。
     __tablename__ = "users"
+    # 写入时取回数据库生成的时间，异步代码随后就能读取，无须再单独查一次用户。
+    __mapper_args__ = {"eager_defaults": True}
     # 用户名唯一约束覆盖软删除账号，删除后仍不能被别人重新注册使用。
     # 其余检查保证密码状态相互匹配、已删除用户停用，声明约束不会自行建表。
     __table_args__ = (
@@ -118,6 +122,15 @@ class User(Base):
     # 账号创建时间，使用数据库生成的带时区时间，不是秒数或毫秒数。
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    # 用户记录实际修改时自动更新时间；重复提交相同状态且没有其他修改时保持原值。
+    # 使用 UPDATE 开始时的数据库时间；FetchedValue 仅提示取回结果，不会创建触发器。
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.statement_timestamp(),
+        server_onupdate=FetchedValue(),
     )
     # 软删除时间；None 表示未删除，有时间即从正常账号查询和登录范围中排除。
     deleted_at: Mapped[datetime | None] = mapped_column(

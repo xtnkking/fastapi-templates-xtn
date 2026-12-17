@@ -9,18 +9,34 @@
 # 2026/09/23    XTN       V1.000        请求结构拆分后直接验证 HTTP Body 的目标 ID 与原有字段规则
 # 2026/10/09    XTN       V1.001        角色变更响应模型统一使用 Response 后缀
 # 2026/10/10    XTN       V1.002        验证管理请求与响应的公共字段边界及角色修改结构约束
+# 2026/12/17    XTN       V1.003        验证角色时间字段、数据库更新规则及列表详情返回值
 # --------------------------------------------------------------------------------------------------
 
 """管理请求字段校验和响应不可变行为。"""
 
 
-from typing import Any
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, ValidationError
+from sqlalchemy import DateTime, FetchedValue, insert, update
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine.interfaces import Dialect
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.access.authorization import AuthorizationContext, RoleGrant, UserInfo
+from app.core.access.permissions import PermissionKey
 from app.core.ids import new_entity_id
 from app.core.response import PageResponse
+from app.db.postgres_db import get_postgres_session
+from app.main import app
+from app.models.postgres.role import Role
+from app.repositories.postgres.role_repository import role_repository
 from app.schemas.role import (
     RoleCreateRequest,
     RoleMutationResponse,
@@ -305,6 +321,8 @@ def test_role_mutation_snapshot_is_immutable() -> None:
         is_protected=False,
         permissions=("projects:read",),
         version=3,
+        created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC),
         deleted_at=None,
     )
     result = RoleMutationResponse(role=role)
@@ -315,3 +333,90 @@ def test_role_mutation_snapshot_is_immutable() -> None:
         role.version = 4
     with pytest.raises(ValidationError):
         result.role = role.model_copy(update={"version": 4})
+
+
+def test_role_timestamps_use_database_defaults_and_fetch_updated_value() -> None:
+    """不连接数据库，检查角色时间默认值，以及更新时取回新时间的 SQL。"""
+    columns = Role.__table__.columns
+    for name in ("created_at", "updated_at"):
+        column = columns[name]
+        assert isinstance(column.type, DateTime)
+        assert column.type.timezone
+        assert not column.nullable
+        assert column.server_default is not None
+        assert str(column.server_default.arg) == "now()"
+        assert RoleResponse.model_fields[name].is_required()
+
+    assert columns.updated_at.onupdate is not None
+    assert str(columns.updated_at.onupdate.arg) == "statement_timestamp()"
+    assert isinstance(columns.updated_at.server_onupdate, FetchedValue)
+    assert Role.__mapper__.eager_defaults is True
+    sql_dialect = cast(Callable[[], Dialect], postgresql.dialect)()
+    new_role_query = insert(Role).values(
+        id=new_entity_id("R"), key="reader", name="Reader", level=10,
+    ).return_defaults()
+    compiled_insert = new_role_query.compile(dialect=sql_dialect)
+    assert {"created_at", "updated_at"} <= {column.name for column in compiled_insert.returning}
+
+    role_update_query = update(Role).where(Role.id == new_entity_id("R")).values(is_active=False).return_defaults()
+    compiled_update = role_update_query.compile(dialect=sql_dialect)
+    assert "updated_at=statement_timestamp()" in str(compiled_update)
+    assert {column.name for column in compiled_update.returning} == {"updated_at"}
+
+
+async def test_role_list_and_detail_return_stored_timestamps(
+    unprivileged_authorization_context: AuthorizationContext,
+    override_management: Callable[[AuthorizationContext], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """隔离数据库读取，保留真实 Service 和 HTTP 响应，检查两种角色查询都返回原有时间。"""
+    reader_role = RoleGrant(
+        role_id=new_entity_id("R"), key="role_reader", level=100,
+        permissions=frozenset({PermissionKey.ROLES_READ.value}),
+        is_system=False, is_protected=False, is_super_admin=False,
+    )
+    context = replace(
+        unprivileged_authorization_context,
+        user_info=UserInfo.build(
+            user_id=unprivileged_authorization_context.login_info.user_id,
+            user_is_active=True, user_is_protected=False, roles=(reader_role,),
+        ),
+    )
+    role = Role(
+        id=new_entity_id("R"), key="reader", name="Reader", description="Read access", level=10,
+        is_active=True, is_system=False, is_protected=False, is_super_admin=False,
+        version=3, deleted_at=None,
+        created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC),
+    )
+    role_info = RoleGrant(
+        role_id=role.id, key=role.key, level=role.level, permissions=frozenset({"projects:read"}),
+        is_system=False, is_protected=False, is_super_admin=False,
+    )
+    list_roles = AsyncMock(return_value=((role,), 1))
+    get_role_detail = AsyncMock(return_value=role)
+    load_permissions = AsyncMock(return_value={role.id: role_info})
+    monkeypatch.setattr(role_repository, "list_roles", list_roles)
+    monkeypatch.setattr(role_repository, "get_role_detail", get_role_detail)
+    monkeypatch.setattr(role_repository, "get_role_permissions", load_permissions)
+
+    async def database_session() -> AsyncSession:
+        """返回占位会话，数据库操作已在仓储边界替换。"""
+        return cast(AsyncSession, object())
+
+    override_management(context)
+    monkeypatch.setitem(app.dependency_overrides, get_postgres_session, database_session)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = await client.get("/api/v1/roles/list")
+        detailed = await client.get("/api/v1/roles/detail", params={"role_id": role.id})
+
+    assert listed.status_code == detailed.status_code == 200
+    list_data = listed.json()["data"]
+    detail_data = detailed.json()["data"]
+    assert list_data["total"] == 1
+    assert list_data["items"] == [detail_data]
+    assert detail_data["created_at"] == "2026-12-16T09:00:00Z"
+    assert detail_data["updated_at"] == "2026-12-17T10:00:00Z"
+    list_roles.assert_awaited_once()
+    get_role_detail.assert_awaited_once()
+    assert load_permissions.await_count == 2

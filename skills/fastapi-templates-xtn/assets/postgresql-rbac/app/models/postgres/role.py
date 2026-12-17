@@ -17,6 +17,7 @@
 # 2026/10/15    XTN       V1.008        权限关系统一使用绑定操作人和绑定时间字段
 # 2026/10/20    XTN       V1.009        角色等级字段及对应列约束统一使用 level
 # 2026/11/27    XTN       V1.010        系统角色只保留超级管理员和普通用户，admin 可作普通角色
+# 2026/12/17    XTN       V1.011        角色记录统一维护更新时间，并随写入取回数据库时间
 # --------------------------------------------------------------------------------------------------
 
 
@@ -27,6 +28,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    FetchedValue,
     ForeignKey,
     Index,
     Integer,
@@ -50,6 +52,8 @@ class Role(Base):
 
     # 角色定义表；一个用户可绑定多个角色，具体能力来自 RolePermission 中的有效绑定。
     __tablename__ = "roles"
+    # 写入时取回数据库生成的时间，异步代码随后就能读取，无须再单独查询角色。
+    __mapper_args__ = {"eager_defaults": True}
     # 角色键终身唯一；固定两个系统角色的等级与标志，普通角色软删除必须同时停用。
     # 唯一索引只能保证一条超级管理员角色定义，不能保证只有一名用户绑定该角色。
     # 超级管理员用户绑定的最终唯一性仍需使用者在数据库自行落实保护。
@@ -164,6 +168,15 @@ class Role(Base):
     # 角色创建的带时区时间，由数据库生成。
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    # 角色记录实际修改时自动更新时间；重复提交相同内容或状态时保持原值。
+    # 使用 UPDATE 开始时的数据库时间；FetchedValue 仅提示取回结果，不会创建触发器。
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.statement_timestamp(),
+        server_onupdate=FetchedValue(),
     )
     # 软删除时间；None 表示未删除。普通角色删除后保留历史记录，且必须已停用。
     deleted_at: Mapped[datetime | None] = mapped_column(

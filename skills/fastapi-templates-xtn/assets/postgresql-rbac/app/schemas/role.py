@@ -21,6 +21,7 @@
 # 2026/10/19    XTN       V1.012        角色操作只返回最终角色信息，不返回内部变更标记
 # 2026/10/20    XTN       V1.013        角色创建请求和响应的等级统一使用 level
 # 2026/10/26    XTN       V1.014        说明软删除角色的列表结果返回空权限
+# 2026/12/17    XTN       V1.015        角色响应返回创建时间和最近更新时间
 # --------------------------------------------------------------------------------------------------
 
 
@@ -200,6 +201,8 @@ class RoleResponse(ResponseBase):
         description="已绑定且未软删除的权限键；停用角色展示配置但不提供有效权限，已删除角色返回空列表。",
     )
     version: int = Field(description="当前角色编辑版本；下次修改时作为 expected_version 原样提交。")
+    created_at: datetime = Field(description="角色创建时间，返回带时区的 ISO 8601 时间。")
+    updated_at: datetime = Field(description="角色记录最近修改时间，返回带时区的 ISO 8601 时间；新建时等于创建时间。")
     deleted_at: datetime | None = Field(description="软删除时间，包含时区；null 表示尚未删除。")
 
 

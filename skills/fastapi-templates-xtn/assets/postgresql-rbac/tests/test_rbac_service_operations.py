@@ -9,11 +9,13 @@
 # 2026/10/24    XTN       V1.000        补充角色权限变更的幂等、版本和事务内审计回归
 # 2026/10/24    XTN       V1.001        权限变更测试对齐 user_role_transaction 入口
 # 2026/10/26    XTN       V1.002        用户权限信息类型统一使用 UserInfo，保持原有验证行为
+# 2026/12/17    XTN       V1.003        验证权限变更先读取更新时间再整理响应，重复操作保留时间
 # --------------------------------------------------------------------------------------------------
 
 import uuid
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 
@@ -92,6 +94,8 @@ async def test_role_permission_changes_keep_bindings_version_and_audit_consisten
         id=role_id, key="project-reader", name="项目查询", description="项目角色", level=100,
         is_active=True, is_system=False, is_protected=False, is_super_admin=False,
         version=7, deleted_at=None,
+        created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC),
     )
     role_info = RoleGrant(
         role_id=role_id, key=role.key, level=role.level, permissions=frozenset(before),
@@ -137,6 +141,15 @@ async def test_role_permission_changes_keep_bindings_version_and_audit_consisten
     audits: list[OperationAuditEvent] = []
     transaction_open = False
     stages: list[str] = []
+    original_updated_at = role.updated_at
+    changed_updated_at = datetime(2026, 12, 17, 11, tzinfo=UTC)
+
+    async def flush_changes() -> None:
+        # 模拟数据库返回新时间，只检查业务读取顺序，不代替真实 PostgreSQL 更新验证。
+        assert transaction_open
+        if role.version != 7:
+            role.updated_at = changed_updated_at
+        stages.append("flush")
 
     def add_bindings(bindings: Iterable[RolePermission]) -> None:
         assert transaction_open
@@ -162,6 +175,7 @@ async def test_role_permission_changes_keep_bindings_version_and_audit_consisten
 
     session.add_all.side_effect = add_bindings
     session.add.side_effect = add_audit
+    session.flush.side_effect = flush_changes
     monkeypatch.setattr(role_service_module, "user_role_transaction", transaction)
 
     result = await service.change_role_permissions(
@@ -170,7 +184,7 @@ async def test_role_permission_changes_keep_bindings_version_and_audit_consisten
         operation=operation, expected_version=7,
     )
 
-    assert stages == ["begin", "audit", "end"]
+    assert stages == ["begin", "flush", "audit", "end"]
     assert {binding.permission_id for binding in added_bindings} == {permission_ids[key] for key in new_bindings}
     assert len(added_bindings) == len(new_bindings)
     assert all(binding.role_id == role_id and binding.bound_by_user_id == current_user_id for binding in added_bindings)
@@ -189,6 +203,8 @@ async def test_role_permission_changes_keep_bindings_version_and_audit_consisten
     else:
         unbind.assert_not_awaited()
     assert role.version == result.role.version == expected_version
+    assert result.role.updated_at == (changed_updated_at if expected_version == 8 else original_updated_at)
+    assert result.role.created_at == role.created_at
     assert result.role.permissions == tuple(sorted(after))
     audit = audits[0]
     expected_action = (RbacAuditAction.BIND_ROLE_PERMISSIONS if operation == "bind"
@@ -207,6 +223,7 @@ async def test_role_permission_changes_keep_bindings_version_and_audit_consisten
         result.role.permissions
     )
     assert audit.after_state["version"] == audit.response_data["data"]["role"]["version"] == expected_version
+    assert audit.response_data["data"]["role"]["updated_at"] == result.role.model_dump(mode="json")["updated_at"]
     session.commit.assert_not_awaited()
 
 

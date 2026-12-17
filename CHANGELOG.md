@@ -6,6 +6,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Add non-null timezone-aware `updated_at` to `users` and `roles`, and both
+  `created_at` and `updated_at` to `permissions`. User, role and permission
+  list/detail responses, plus their shared resource responses, return both
+  timestamps as ISO 8601 values without extra queries.
+- Refresh update times from the database on actual SQLAlchemy row updates;
+  reads and repeated requests with no changes preserve them. Role permission
+  edits refresh the role timestamp through its existing version update, while
+  changing only user-role bindings does not refresh the user row. Editing
+  code-owned permission names, groups or route mappings does not refresh
+  permission timestamps; permission APIs remain read-only.
+- Order user lists by `created_at` descending, then `user_id` ascending for
+  equal creation times, before pagination. Updating an account does not move it
+  to the front; role list ordering remains unchanged.
+- Document the existing-database handoff for the new timestamp columns. Users
+  and roles may use their existing creation time as an initial update-time
+  baseline; permissions require available historical records or an explicitly
+  documented migration baseline for both fields. Unknown historical times
+  cannot be reconstructed. Models do not alter an existing database or install
+  triggers; hand-written SQL must maintain update times itself.
+
 - Centralize password rules in `core/security/password_rules.py`. Every new
   password must include uppercase, lowercase, a digit and ASCII punctuation
   within the existing 8–32 character bounds. Registration, creation, change,

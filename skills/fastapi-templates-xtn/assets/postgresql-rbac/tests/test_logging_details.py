@@ -10,6 +10,7 @@
 # 2026/10/14    XTN       V1.001        验证响应业务提示保留且请求、嵌套文本和凭据仍脱敏
 # 2026/10/15    XTN       V1.002        用真实统一响应验证业务结果与路由函数动作名称
 # 2026/10/15    XTN       V1.003        验证集中提取请求目标及创建成功后发送失败时保留新 ID
+# 2026/12/17    XTN       V1.004        角色响应测试夹具补齐创建及更新时间
 # --------------------------------------------------------------------------------------------------
 
 import asyncio
@@ -19,6 +20,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -406,7 +408,9 @@ async def test_role_target_is_distinct_and_invalid_target_is_not_a_business_id()
         ("/api/v1/roles/create", "create_role", RoleMutationResponse(
             role=RoleResponse(id=ROLE_ID, key="support", name="客服", description="",
                               level=1, is_active=True, is_system=False, is_protected=False,
-                              permissions=(), version=1, deleted_at=None),
+                              permissions=(), version=1, deleted_at=None,
+                              created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+                              updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC)),
         ), None, ROLE_ID),
         ("/api/v1/roles/create", "create_role", {"role": {"id": ROLE_ID}}, None, ROLE_ID),
     ],

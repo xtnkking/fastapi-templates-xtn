@@ -307,7 +307,9 @@ POST /api/v1/users/roles/unbind
 ```
 
 Permission list/detail items have the same `id`, `key`, `name`, `group_key`,
-`group_name`, `description` and `api_routes` contract. Verify Chinese/English
+`group_name`, `description`, `api_routes`, `created_at` and `updated_at` contract.
+Verify timezone-aware stored timestamps in list/detail responses and unchanged
+timestamps across languages without an extra query. Verify Chinese/English
 names, group names and descriptions, unchanged keys and routes across languages,
 and unknown permission fallback to its key, the localized `other` group and its
 stored description. Display metadata must not change permission grants.

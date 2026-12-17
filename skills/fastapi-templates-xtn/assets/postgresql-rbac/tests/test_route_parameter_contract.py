@@ -26,10 +26,12 @@
 # 2026/10/24    XTN       V2.013        角色绑定及解绑接口权限采用 bind 和 unbind
 # 2026/10/26    XTN       V2.014        用户权限信息类型统一使用 UserInfo，保持原有验证行为
 # 2026/11/26    XTN       V2.015        本人接口文档检查纳入基础权限及其说明格式
+# 2026/12/17    XTN       V2.016        用户状态响应替身补齐创建和更新时间
 # --------------------------------------------------------------------------------------------------
 
 import uuid
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from typing import Annotated, Any
 from unittest.mock import AsyncMock
 
@@ -368,6 +370,8 @@ async def test_post_uses_json_target_when_query_names_conflict(isolated_manageme
     isolated_management.update_user_status.return_value = UserResponse(
         user_id=target_id, user_name="normal_user", is_active=False, bound_role_ids=(), effective_role_ids=(),
         role_level=0, effective_permissions=(),
+        created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC),
     )
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post("/api/v1/users/disable", params={"user_id": new_entity_id("U")},

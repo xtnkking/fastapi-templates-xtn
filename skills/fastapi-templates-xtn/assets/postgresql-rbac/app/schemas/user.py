@@ -28,8 +28,11 @@
 # 2026/10/20    XTN       V1.019        管理员创建和重置密码按 NewPassword 检查当前策略长度
 # 2026/10/20    XTN       V1.020        用户详情与本人权限统一返回 role_level
 # 2026/10/24    XTN       V1.021        用户角色操作响应简化命名为 UserRoleResponse
+# 2026/12/17    XTN       V1.022        用户响应返回账号创建时间和最近更新时间
 # --------------------------------------------------------------------------------------------------
 
+
+from datetime import datetime
 
 from pydantic import Field, field_validator
 from pydantic_core import PydanticCustomError
@@ -140,6 +143,8 @@ class UserResponse(ResponseBase):
     )
     # 只合并有效角色的权限键，停用角色不会继续提供权限。
     effective_permissions: tuple[str, ...] = Field(description="有效角色提供的权限键并集；已停用角色不提供有效权限。")
+    created_at: datetime = Field(description="账号创建时间，返回带时区的 ISO 8601 时间。")
+    updated_at: datetime = Field(description="用户记录最近修改时间，返回带时区的 ISO 8601 时间；新建时等于创建时间。")
 
 
 class UserRoleResponse(ResponseBase):

@@ -44,6 +44,7 @@
 # 2026/10/26    XTN       V1.035        用户权限结果字段明确区分生效信息与含停用角色的信息
 # 2026/10/26    XTN       V1.036        角色列表透传六项筛选，软删除结果只展示基本信息
 # 2026/10/26    XTN       V1.037        减少角色长属性链，展开列表组装并集中权限操作选择
+# 2026/12/17    XTN       V1.038        角色响应带上创建和更新时间，写入后取新时间再记录结果
 # --------------------------------------------------------------------------------------------------
 
 
@@ -174,6 +175,8 @@ class RoleService:
             is_protected=role.is_protected,
             permissions=tuple(sorted(permissions)),
             version=role.version,
+            created_at=role.created_at,
+            updated_at=role.updated_at,
             deleted_at=role.deleted_at,
         )
 
@@ -498,7 +501,8 @@ class RoleService:
             if changed:
                 # 内容变了才增加版本，让旧页面刷新后再修改。
                 role.version += 1
-            # 3. 整理结果和修改前后状态，随审计一起提交。
+            # 3. 先写入并取回更新时间，再整理响应和审计；此时还没提交。
+            await session.flush()
             role_after = self._build_role_response(role, permissions_before)
             response = RoleMutationResponse(role=role_after)
             AuditService.audit_success(
@@ -558,7 +562,8 @@ class RoleService:
                 # 3. 状态变了才增加版本，不改已有绑定。
                 role.is_active = is_active
                 role.version += 1
-            # 4. 整理结果和修改前后状态，随审计一起提交。
+            # 4. 先写入并取回更新时间，再整理响应和审计；此时还没提交。
+            await session.flush()
             role_after = self._build_role_response(role, permissions_before)
             response = RoleMutationResponse(role=role_after)
             if changed:
@@ -629,8 +634,9 @@ class RoleService:
                 deleted_at=deleted_at,
                 deleted_by_user_id=locked_role.current_user.user_id,
             )
-            # 3. 增加角色版本，记录删除前后状态，随审计一起提交。
+            # 3. 增加版本并写入，取回更新时间后再整理响应和审计；此时还没提交。
             role.version += 1
+            await session.flush()
             role_after = self._build_role_response(role, ())
             response = RoleMutationResponse(role=role_after)
             AuditService.audit_success(
@@ -754,7 +760,8 @@ class RoleService:
                 # 旧页面须刷新后再改，避免覆盖本次权限修改。
                 role.version += 1
 
-            # 6. 整理结果和修改前后状态，随审计一起提交。
+            # 6. 先写入并取回更新时间，再整理响应和审计；此时还没提交。
+            await session.flush()
             role_after = self._build_role_response(role, permission_keys_after)
             response = RoleMutationResponse(role=role_after)
             if not changed:

@@ -103,6 +103,7 @@
 # 2026/11/27    XTN       V1.094        登录失败测试检查对齐账号状态与密码错误的统一结果
 # 2026/11/27    XTN       V1.095        固定系统角色仅保留超级管理员和普通用户，拒绝恢复默认管理员
 # 2026/11/28    XTN       V1.096        核对权限展示目录、响应字段与启动时实际接口映射
+# 2026/12/17    XTN       V1.097        权限目录响应合同包含记录创建和更新时间
 # --------------------------------------------------------------------------------------------------
 
 """Validate the distributable Skill without external Python dependencies."""
@@ -3238,7 +3239,9 @@ def validate_permission_directory(errors: list[str]) -> None:
 
     # 3. 响应公开同一组字段；关联接口只暴露方法和路径，不把内部依赖或权限上下文返回出去。
     for class_name, expected_fields in (
-        ("PermissionResponse", {"id", "key", "name", "group_key", "group_name", "description", "api_routes"}),
+        ("PermissionResponse", {
+            "id", "key", "name", "group_key", "group_name", "description", "api_routes", "created_at", "updated_at",
+        }),
         ("PermissionApiRouteResponse", {"method", "path"}),
     ):
         response = _class_node(trees["schema"], class_name)

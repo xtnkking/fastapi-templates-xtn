@@ -36,6 +36,10 @@
 # 2026/12/07    XTN       V1.027        角色列表按等级从高到低排序，验证同级顺序、分页和查看范围
 # 2026/12/07    XTN       V1.028        权限目录支持角色筛选，验证绑定、解绑和计数分页范围
 # 2026/12/07    XTN       V1.029        权限分组与角色条件组合查询，验证显式分组和其他权限
+# 2026/12/17    XTN       V1.030        验证正常和软删除用户资料均保留数据库时间
+# 2026/12/17    XTN       V1.031        用户列表按创建时间倒序，验证同时间顺序、分页和查看范围
+# 2026/12/17    XTN       V1.032        角色响应测试夹具补齐创建及更新时间
+# 2026/12/17    XTN       V1.033        权限查询及响应夹具补齐创建和更新时间
 # --------------------------------------------------------------------------------------------------
 
 """权限查询与软解绑的隔离范围验证。"""
@@ -452,13 +456,16 @@ async def test_user_permissions_reject_deleted_input_before_database_access() ->
 
 @pytest.mark.parametrize("include_live", [False, True])
 async def test_visible_details_show_deleted_users_without_loading_their_roles(include_live: bool) -> None:
+    created_at = datetime(2026, 12, 16, 9, tzinfo=UTC)
+    updated_at = datetime(2026, 12, 17, 10, tzinfo=UTC)
     live_user = User(
         user_id=new_entity_id("U"), user_name="live", is_active=True,
-        is_protected=False, token_version=1,
+        is_protected=False, token_version=1, created_at=created_at, updated_at=updated_at,
     )
     deleted_user = User(
         user_id=new_entity_id("U"), user_name="deleted", is_active=False,
         is_protected=False, token_version=4, deleted_at=datetime.now(UTC),
+        created_at=created_at, updated_at=updated_at,
     )
     live_role = Role(
         id=new_entity_id("R"), key="reader", level=100, is_active=True,
@@ -478,6 +485,7 @@ async def test_visible_details_show_deleted_users_without_loading_their_roles(in
 
     deleted_detail = details[deleted_user.user_id]
     assert deleted_detail.user_name == "deleted"
+    assert (deleted_detail.created_at, deleted_detail.updated_at) == (created_at, updated_at)
     assert deleted_detail.bound_role_ids == ()
     assert deleted_detail.user_info.user_id == deleted_user.user_id
     assert deleted_detail.user_info.user_is_active is False
@@ -486,6 +494,7 @@ async def test_visible_details_show_deleted_users_without_loading_their_roles(in
     if include_live:
         execute.assert_awaited_once()
         live_detail = details[live_user.user_id]
+        assert (live_detail.created_at, live_detail.updated_at) == (created_at, updated_at)
         assert live_detail.bound_role_ids == (live_role.id,)
         assert live_detail.user_info.permissions == frozenset({"projects:read"})
         assert execute.await_args is not None
@@ -969,6 +978,82 @@ async def test_user_filters_apply_to_the_same_count_and_page_scope(
     assert count_scope.whereclause is not None
     assert page_statement.whereclause is not None
     assert count_scope.whereclause.compare(page_statement.whereclause)
+    assert "ORDER BY users.created_at DESC, users.user_id" in str(page_statement.compile())
+
+
+@pytest.mark.parametrize("super_admin", [False, True], ids=("admin", "super-admin"))
+@pytest.mark.parametrize("is_deleted", [False, True], ids=("live", "deleted"))
+@pytest.mark.parametrize("page", [1, 2, 3])
+async def test_user_list_created_time_sort_runs_before_pagination(
+    super_admin: bool,
+    is_deleted: bool,
+    page: int,
+) -> None:
+    """执行真实分页 SQL：新账号在前，同时间按 ID 排序，隐藏目标不能占用分页或总数。"""
+    current_user = UserInfo.build(
+        user_id="U-current", user_is_active=True, user_is_protected=False,
+        roles=(RoleGrant(
+            role_id="R-current", key="super_admin" if super_admin else "admin",
+            level=1000 if super_admin else 500, permissions=frozenset(),
+            is_system=super_admin, is_protected=super_admin, is_super_admin=super_admin,
+        ),),
+    )
+    # 插入顺序、ID 顺序和时间顺序刻意不同；三个相同时间的账号会跨越分页边界。
+    fixture_sql = """
+        WITH user_fixture(user_id, user_name, is_active, is_protected, created_at, deleted_at) AS (VALUES
+            ('U-z-old', 'old', 1, 0, '2026-12-14', NULL),
+            ('U-z-new', 'new_z', 1, 0, '2026-12-17', NULL),
+            ('U-peer-new', 'peer', 1, 0, '2026-12-18', NULL),
+            ('U-b-middle', 'middle', 1, 0, '2026-12-15', NULL),
+            ('U-a-new', 'new_a', 1, 0, '2026-12-17', NULL),
+            ('U-protected-new', 'protected', 1, 1, '2026-12-19', NULL),
+            ('U-m-new', 'new_m', 1, 0, '2026-12-17', NULL),
+            ('U-disabled', 'disabled', 0, 0, '2026-12-16', NULL),
+            ('U-z-deleted', 'deleted_z', 0, 0, '2026-12-16', '2026-12-17'),
+            ('U-a-deleted', 'deleted_a', 0, 0, '2026-12-17', '2026-12-17'),
+            ('U-peer-deleted', 'deleted_peer', 0, 0, '2026-12-18', '2026-12-19')
+        ), users AS (
+            SELECT *, NULL AS password_hash, NULL AS password_changed_at, 0 AS token_version,
+                created_at AS updated_at, NULL AS deleted_by_user_id FROM user_fixture
+        ), roles(id, level, is_active, is_protected, deleted_at) AS (VALUES
+            ('R-peer', 500, 1, 0, NULL)
+        ), user_roles(user_id, role_id, deleted_at) AS (VALUES
+            ('U-peer-new', 'R-peer', NULL), ('U-peer-deleted', 'R-peer', NULL)
+        )
+    """
+    expected_ids: tuple[str, ...]
+    if is_deleted:
+        expected_ids = ("U-peer-deleted",) if super_admin else ()
+        expected_ids += ("U-a-deleted", "U-z-deleted")
+    else:
+        expected_ids = ("U-protected-new", "U-peer-new") if super_admin else ()
+        expected_ids += ("U-a-new", "U-m-new", "U-z-new", "U-disabled", "U-b-middle", "U-z-old")
+    offset = (page - 1) * 2
+    expected_page = expected_ids[offset:offset + 2]
+    scalar = AsyncMock(return_value=len(expected_ids))
+    expected_users = tuple(User(user_id=user_id) for user_id in expected_page)
+    scalars = AsyncMock(return_value=SimpleNamespace(all=lambda: expected_users))
+    session = cast(AsyncSession, SimpleNamespace(scalar=scalar, scalars=scalars))
+
+    users, total = await user_repository.list_users(
+        session, current_user=current_user, page=page, page_size=2, is_deleted=is_deleted,
+    )
+
+    assert users == expected_users
+    assert total == len(expected_ids)
+    assert scalar.await_args is not None
+    assert scalars.await_args is not None
+    count_query = scalar.await_args.args[0]
+    page_query = scalars.await_args.args[0]
+    with closing(sqlite3.connect(":memory:")) as database:
+        for query, expected in (
+            (count_query, [(len(expected_ids),)]),
+            (page_query.with_only_columns(User.user_id), [(user_id,) for user_id in expected_page]),
+            (page_query.with_only_columns(User.user_id).offset(0).limit(200),
+             [(user_id,) for user_id in expected_ids]),
+        ):
+            sql = str(query.compile(dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True}))
+            assert database.execute(fixture_sql + sql).fetchall() == expected
 
 
 # CTE 只给 SELECT 提供内存常量；完整角色列让原始总数和分页 SQL 都能直接执行。
@@ -990,6 +1075,7 @@ _ROLE_FILTER_FIXTURE_SQL = r"""
         ('R-deleted-super', 'old-super', 'Deleted super', 1000, 0, 1, 1, 1, '2026-10-01')
     ), roles AS (
         SELECT *, '' AS description, 0 AS version, '2026-10-01' AS created_at,
+                  '2026-10-01' AS updated_at,
             NULL AS deleted_by_user_id FROM role_fixture
     )
 """
@@ -1152,11 +1238,15 @@ async def test_role_list_loads_permissions_only_for_live_roles(
         id=new_entity_id("R"), key="old", name="Deleted", description="", level=10,
         is_active=False, is_system=False, is_protected=False, is_super_admin=False,
         version=0, deleted_at=datetime(2026, 10, 1, tzinfo=UTC),
+        created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC),
     )
     disabled = Role(
         id=new_entity_id("R"), key="disabled", name="Disabled", description="", level=10,
         is_active=False, is_system=False, is_protected=False, is_super_admin=False,
         version=0, deleted_at=None,
+        created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC),
     )
     roles = {"empty": (), "deleted": (deleted,), "disabled": (disabled,), "mixed": (deleted, disabled)}[state]
     live_roles = tuple(role for role in roles if role.deleted_at is None)
@@ -1212,7 +1302,7 @@ async def test_permission_count_and_page_exclude_soft_deleted_entries() -> None:
 
 
 _PERMISSION_ROLE_FILTER_FIXTURE_SQL = """
-    WITH permissions(id, key, description, deleted_at, deleted_by_user_id) AS (VALUES
+    WITH permission_data(id, key, description, deleted_at, deleted_by_user_id) AS (VALUES
         ('P-read', 'projects:read', 'Read', NULL, NULL),
         ('P-update', 'projects:update', 'Update', NULL, NULL),
         ('P-unbound', 'users:read', 'Unbound', NULL, NULL),
@@ -1220,6 +1310,9 @@ _PERMISSION_ROLE_FILTER_FIXTURE_SQL = """
         ('P-future', 'roles:future', 'Unknown permission', NULL, NULL),
         ('P-other', 'roles:read', 'Other role', NULL, NULL),
         ('P-deleted', 'users:delete', 'Deleted', '2026-12-01', NULL)
+    ), permissions AS (
+        SELECT *, '2026-12-16T09:00:00+00:00' AS created_at,
+            '2026-12-17T10:00:00+00:00' AS updated_at FROM permission_data
     ), role_permissions(id, role_id, permission_id, deleted_at) AS (VALUES
         ('RP-old-read', 'R-first', 'P-read', '2026-12-01'),
         ('RP-read', 'R-first', 'P-read', NULL),
@@ -1292,7 +1385,10 @@ async def test_permission_detail_returns_public_fields_or_original_not_found(fou
     :return: 无返回值，断言公开结果与原 HTTP 404 业务语义保持一致。
     """
     permission_id = new_entity_id("P")
-    permission = Permission(id=permission_id, key="projects:read", description="读取项目") if found else None
+    created_at = datetime(2026, 12, 16, 9, tzinfo=UTC)
+    updated_at = datetime(2026, 12, 17, 10, tzinfo=UTC)
+    permission = Permission(id=permission_id, key="projects:read", description="读取项目",
+                            created_at=created_at, updated_at=updated_at) if found else None
     execute = AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: permission))
     session = cast(AsyncSession, SimpleNamespace(execute=execute))
 
@@ -1306,6 +1402,7 @@ async def test_permission_detail_returns_public_fields_or_original_not_found(fou
             "group_key": "projects",
             "group_name": translate_for_locale("zh-CN", PERMISSION_GROUP_NAMES[PermissionGroup.PROJECTS]),
             "description": "读取项目", "api_routes": (),
+            "created_at": created_at, "updated_at": updated_at,
         }
     else:
         with pytest.raises(AppError) as caught:

@@ -69,6 +69,7 @@
 # 2026/10/26    XTN       V1.060        用户权限结果字段明确区分生效信息与含停用角色的信息
 # 2026/11/26    XTN       V1.061        创建用户调用直观命名的用户名校验入口
 # 2026/11/26    XTN       V1.062        创建和重置密码统一引用密码规则文件
+# 2026/12/17    XTN       V1.063        用户共用响应带上账号创建时间和最近更新时间
 # --------------------------------------------------------------------------------------------------
 
 from collections.abc import Iterable
@@ -982,6 +983,8 @@ class UserService:
             effective_role_ids=tuple(role.role_id for role in user_info.roles),
             role_level=user_info.role_level,
             effective_permissions=tuple(sorted(user_info.permissions)),
+            created_at=user_details.created_at,
+            updated_at=user_details.updated_at,
         )
 
 

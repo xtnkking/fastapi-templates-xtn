@@ -14,16 +14,21 @@
 # 2026/11/28    XTN       V1.004        验证权限名称、业务分组和实际路由关联的完整双语响应
 # 2026/12/07    XTN       V1.005        验证按角色查询权限的参数、查看权限、目标范围和分页
 # 2026/12/07    XTN       V1.006        验证分组参数、角色组合筛选和原有查看权限边界
+# 2026/12/17    XTN       V1.007        验证权限创建及更新时间的数据库规则和列表详情输出
 # --------------------------------------------------------------------------------------------------
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import DateTime, FetchedValue, insert, update
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.route_validation import validate_v1_api_routes
@@ -87,7 +92,9 @@ async def permissions_client(
     )
     # 模拟数据库已有的英文说明；内置权限仍须依据当前请求语言返回。
     permission = Permission(id=new_entity_id("P"), key=PermissionKey.PERMISSIONS_READ.value,
-                            description="Legacy English description")
+                            description="Legacy English description",
+                            created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+                            updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC))
     monkeypatch.setattr(permission_repository,
                         "count_live_permissions", AsyncMock(return_value=1))
     monkeypatch.setattr(permission_repository, "list_live_permissions", AsyncMock(
@@ -161,15 +168,48 @@ def test_permission_groups_follow_the_business_not_key_prefix(group: PermissionG
 def test_permission_response_schema_publishes_display_and_route_fields() -> None:
     """公开模型声明全部展示字段；关联接口是方法和路径对象数组，不混入调用者权限。"""
     schema = PermissionResponse.model_json_schema()
-    fields = {"id", "key", "name", "group_key", "group_name", "description", "api_routes"}
+    fields = {"id", "key", "name", "group_key", "group_name", "description", "api_routes", "created_at", "updated_at"}
     assert set(schema["properties"]) == fields
     assert set(schema["required"]) == fields
     assert schema["additionalProperties"] is False
     assert schema["properties"]["api_routes"]["type"] == "array"
+    for name in ("created_at", "updated_at"):
+        assert schema["properties"][name]["format"] == "date-time"
     route_schema = schema["$defs"]["PermissionApiRouteResponse"]
     assert set(route_schema["properties"]) == {"method", "path"}
     assert set(route_schema["required"]) == {"method", "path"}
     assert route_schema["additionalProperties"] is False
+
+
+def test_permission_timestamps_use_database_defaults_and_fetch_updated_value() -> None:
+    """不连接数据库，检查权限创建时间默认值，以及更新时取回新时间的 SQL。"""
+    columns = Permission.__table__.columns
+    for name in ("created_at", "updated_at"):
+        column = columns[name]
+        assert isinstance(column.type, DateTime)
+        assert column.type.timezone
+        assert not column.nullable
+        assert column.server_default is not None
+        assert str(column.server_default.arg) == "now()"
+        assert PermissionResponse.model_fields[name].is_required()
+
+    assert columns.updated_at.onupdate is not None
+    assert str(columns.updated_at.onupdate.arg) == "statement_timestamp()"
+    assert isinstance(columns.updated_at.server_onupdate, FetchedValue)
+    assert Permission.__mapper__.eager_defaults is True
+    sql_dialect = cast(Callable[[], Dialect], postgresql.dialect)()
+    new_permission_query = insert(Permission).values(
+        id=new_entity_id("P"), key="invoices:read", description="Read invoices",
+    ).return_defaults()
+    compiled_insert = new_permission_query.compile(dialect=sql_dialect)
+    assert {"created_at", "updated_at"} <= {column.name for column in compiled_insert.returning}
+
+    permission_update_query = update(Permission).where(Permission.id == new_entity_id("P")).values(
+        description="Read current invoices",
+    ).return_defaults()
+    compiled_update = permission_update_query.compile(dialect=sql_dialect)
+    assert "updated_at=statement_timestamp()" in str(compiled_update)
+    assert {column.name for column in compiled_update.returning} == {"updated_at"}
 
 
 @pytest.mark.parametrize("locale", ["zh-CN", "en", "unsupported"])
@@ -233,8 +273,12 @@ async def test_permission_api_localizes_description(permissions_client: tuple[As
             {"method": "GET", "path": "/api/v1/permissions/detail"},
             {"method": "GET", "path": "/api/v1/permissions/list"},
         ],
+        "created_at": "2026-12-16T09:00:00Z",
+        "updated_at": "2026-12-17T10:00:00Z",
     }
     assert permission.description == "Legacy English description"
+    assert permission.created_at == datetime(2026, 12, 16, 9, tzinfo=UTC)
+    assert permission.updated_at == datetime(2026, 12, 17, 10, tzinfo=UTC)
 
 
 async def test_concurrent_languages_do_not_modify_shared_permission(
@@ -271,6 +315,8 @@ async def test_concurrent_languages_do_not_modify_shared_permission(
     assert english["group_name"] == translate_for_locale("en", group_message)
     assert chinese["name"] != english["name"] and chinese["group_name"] != english["group_name"]
     assert chinese["api_routes"] == english["api_routes"]
+    assert chinese["created_at"] == english["created_at"] == "2026-12-16T09:00:00Z"
+    assert chinese["updated_at"] == english["updated_at"] == "2026-12-17T10:00:00Z"
     assert PERMISSION_CATALOG == before_catalog
     assert app.state.permission_api_routes == before_routes
 
@@ -306,7 +352,9 @@ async def test_permission_api_returns_catalog_metadata_and_real_http_consumers(
     )
     assert response.status_code == 200, response.text
     item = response.json()["data"]["items"][0] if operation == "list" else response.json()["data"]
-    assert set(item) == {"id", "key", "name", "group_key", "group_name", "description", "api_routes"}
+    assert set(item) == {
+        "id", "key", "name", "group_key", "group_name", "description", "api_routes", "created_at", "updated_at",
+    }
     assert item["id"] == permission.id and item["key"] == key and item["group_key"] == group_key
     assert item["group_name"] == translate_for_locale(locale, PERMISSION_GROUP_NAMES[PermissionGroup(group_key)])
     assert item["api_routes"] == [{"method": method, "path": path} for method, path in expected_routes]

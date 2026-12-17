@@ -87,6 +87,9 @@
 # 2026/11/26    XTN       V1.078        生成项目验证集中密码规则及缺少任一类字符时提前拒绝
 # 2026/11/27    XTN       V1.079        实际生成项目只保留两个系统角色，admin 可作为普通自定义角色
 # 2026/11/28    XTN       V1.080        生成验证权限展示目录、完整示例裁剪和自动接口映射
+# 2026/12/17    XTN       V1.081        生成用户资料保留创建及更新时间和自动更新规则
+# 2026/12/17    XTN       V1.082        生成角色资料保留创建及更新时间和自动更新规则
+# 2026/12/17    XTN       V1.083        生成权限目录保留创建和更新时间及查询响应字段
 # --------------------------------------------------------------------------------------------------
 
 from __future__ import annotations
@@ -313,7 +316,9 @@ for name in ("get_live_user", "get_by_user_name", "get_by_user_id", "require_cur
              "_select_user_role_permissions", "_get_user_permissions"):
     assert not hasattr(user_repository, name), name
 assert UserDetails.__module__ == "app.repositories.postgres.user_repository"
-assert tuple(UserDetails.__dataclass_fields__) == ("user_name", "bound_role_ids", "user_info")
+assert tuple(UserDetails.__dataclass_fields__) == (
+    "user_name", "bound_role_ids", "user_info", "created_at", "updated_at",
+)
 assert UserPermissions.__module__ == "app.repositories.postgres.user_repository"
 assert tuple(UserPermissions.__dataclass_fields__) == ("user_info", "user_info_with_disabled_roles")
 assert tuple(signature(user_repository.get_user_permissions).parameters) == ("session", "users")
@@ -526,6 +531,19 @@ assert not any(name.startswith("app.db.") for name in sys.modules)
 assert "app.core.config" not in sys.modules
 role_columns = set(Base.metadata.tables["roles"].columns.keys())
 assert "level" in role_columns and "management_tier" not in role_columns
+role_time_columns = Base.metadata.tables["roles"].columns
+assert {"created_at", "updated_at"} <= role_columns
+assert not role_time_columns.updated_at.nullable and role_time_columns.updated_at.type.timezone
+assert role_time_columns.updated_at.onupdate is not None
+user_columns = Base.metadata.tables["users"].columns
+assert {"created_at", "updated_at"} <= set(user_columns.keys())
+assert not user_columns.updated_at.nullable and user_columns.updated_at.type.timezone
+assert user_columns.updated_at.onupdate is not None
+permission_columns = Base.metadata.tables["permissions"].columns
+assert {"created_at", "updated_at"} <= set(permission_columns.keys())
+assert not permission_columns.updated_at.nullable and permission_columns.updated_at.type.timezone
+assert permission_columns.created_at.server_default is not None
+assert permission_columns.updated_at.onupdate is not None
 for table_name in ("user_roles", "role_permissions"):
     columns = Base.metadata.tables[table_name].columns
     assert {"bound_by_user_id", "bound_at"} <= set(columns.keys())
@@ -536,12 +554,16 @@ for table_name in ("user_roles", "role_permissions"):
     assert columns.bound_at.server_default is not None
 from app.schemas.user import UserAccessResponse, UserResponse
 from app.schemas.role import RoleCreateRequest, RoleResponse
+from app.schemas.permission import PermissionResponse
 user_properties = UserResponse.model_json_schema()["properties"]
 assert "bound_role_ids" in user_properties and "assigned_role_ids" not in user_properties
 assert "effective_role_ids" in user_properties
+assert {"created_at", "updated_at"} <= user_properties.keys()
 for response_model in (UserResponse, UserAccessResponse):
     assert "role_level" in response_model.model_fields
     assert not {"management_tier", "effective_management_tier"} & set(response_model.model_fields)
+assert {"created_at", "updated_at"} <= RoleResponse.model_fields.keys()
+assert {"created_at", "updated_at"} <= PermissionResponse.model_fields.keys()
 for role_model in (RoleCreateRequest, RoleResponse):
     assert "level" in role_model.model_fields and "management_tier" not in role_model.model_fields
 from app.core.i18n.messages import MessageKey, translate_for_locale
@@ -638,6 +660,7 @@ print(json.dumps({"tables": sorted(Base.metadata.tables), "permissions": sorted(
         """
         target = self.create()
         self.run_python(target, '''
+from datetime import UTC, datetime
 from typing import Annotated
 from unittest.mock import AsyncMock, patch
 from fastapi import APIRouter, Depends, FastAPI
@@ -654,7 +677,7 @@ from app.schemas.permission import PermissionApiRouteResponse, PermissionRespons
 from app.services.permission_service import permission_repository, permission_service
 
 assert set(PermissionResponse.model_fields) == {
-    "id", "key", "name", "group_key", "group_name", "description", "api_routes",
+    "id", "key", "name", "group_key", "group_name", "description", "api_routes", "created_at", "updated_at",
 }
 assert set(PermissionApiRouteResponse.model_fields) == {"method", "path"}
 assert len(PERMISSION_CATALOG) == 17
@@ -693,7 +716,10 @@ assert app.state.permission_api_routes is api_routes
 assert ("GET", "/api/v1/reports/records/list") not in api_routes["users:read"]
 
 async def verify_response_metadata():
-    permission = Permission(id="P123456789ABCDE", key="users:read", description="数据库原说明")
+    permission = Permission(
+        id="P123456789ABCDE", key="users:read", description="数据库原说明",
+        created_at=datetime(2026, 12, 16, 9, tzinfo=UTC), updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC),
+    )
     with patch.object(permission_repository, "get_live_permission", AsyncMock(return_value=permission)):
         chinese = await permission_service.get_permission_detail(
             object(), permission_id=permission.id, permission_api_routes=api_routes,
@@ -709,6 +735,8 @@ async def verify_response_metadata():
     assert chinese.description != english.description
     assert [(route.method, route.path) for route in chinese.api_routes] == list(api_routes["users:read"])
     assert chinese.api_routes == english.api_routes
+    assert chinese.created_at == english.created_at == permission.created_at
+    assert chinese.updated_at == english.updated_at == permission.updated_at
     assert chinese.model_dump(mode="json")["api_routes"] == [
         {"method": method, "path": path} for method, path in api_routes["users:read"]
     ]

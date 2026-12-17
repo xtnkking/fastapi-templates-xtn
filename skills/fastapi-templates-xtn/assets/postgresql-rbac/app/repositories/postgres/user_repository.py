@@ -31,6 +31,8 @@
 # 2026/10/26    XTN       V1.022        说明当前用户检查的通过条件、拒绝原因与权限边界
 # 2026/10/26    XTN       V1.023        用户角色权限信息类型统一命名为 UserInfo
 # 2026/10/26    XTN       V1.024        用户权限结果字段明确区分生效信息与含停用角色的信息
+# 2026/12/17    XTN       V1.025        用户展示资料带上已查询的创建时间和更新时间
+# 2026/12/17    XTN       V1.026        用户列表按创建时间倒序，同一时间按用户 ID 固定顺序
 # --------------------------------------------------------------------------------------------------
 
 from collections.abc import Sequence
@@ -76,6 +78,10 @@ class UserDetails:
     bound_role_ids: tuple[str, ...]
     # 只含页面可见范围内的权限，不能用作完整的授权依据。
     user_info: UserInfo
+    # 账号创建时间，直接使用用户记录中的带时区时间。
+    created_at: datetime
+    # 用户记录最后修改时间；角色关系自身的修改不算修改用户记录。
+    updated_at: datetime
 
 
 class UserRepository:
@@ -403,7 +409,7 @@ class UserRepository:
                          is_deleted: bool = False
                          ) -> tuple[tuple[User, ...], int]:
         """
-            只查当前操作者有权查看的用户，按 ID、用户名和状态返回当前页及总数。
+            只查当前操作者有权查看的用户，可按 ID、用户名和状态筛选，新注册的用户在前。
 
         :param session: 调用方管理生命周期和事务的 PostgreSQL 异步会话。
         :param current_user: 当前操作者的完整权限快照，用于限制可见目标。
@@ -426,10 +432,10 @@ class UserRepository:
         # 2. 总数和当前页共用上面的条件，避免筛选后页数与记录对不上。
         user_count_query = select(func.count()).select_from(user_query.subquery())
         total_users = await session.scalar(user_count_query)
-        # 按唯一 ID 固定排序，让分页顺序稳定。
+        # 先让新注册用户排在前面；创建时间相同时按唯一 ID 排序，再截取当前页。
         user_page_query = (
             user_query
-            .order_by(User.user_id)
+            .order_by(User.created_at.desc(), User.user_id)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -489,6 +495,8 @@ class UserRepository:
                 user_name=user.user_name,
                 bound_role_ids=bound_role_ids,
                 user_info=user_info,
+                created_at=user.created_at,
+                updated_at=user.updated_at,
             )
         return user_details_by_id
 

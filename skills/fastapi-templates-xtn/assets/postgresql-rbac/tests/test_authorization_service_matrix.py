@@ -9,12 +9,15 @@
 # --------------------------------------------------------------------------------------------------
 # 2026/11/26    XTN       V1.000        新建
 # 2026/11/27    XTN       V1.001        验证 admin 可作为无系统特权的自定义角色创建和管理
+# 2026/12/17    XTN       V1.002        用户资料夹具传递时间，验证重复启用保留更新时间
+# 2026/12/17    XTN       V1.003        角色写入验证更新时间在响应与审计组装前刷新
 # --------------------------------------------------------------------------------------------------
 
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
@@ -171,10 +174,15 @@ def world(monkeypatch: pytest.MonkeyPatch) -> ServiceWorld:
         current_id: User(user_id=current_id, user_name="current_manager", is_active=True, token_version=0),
         target_id: User(user_id=target_id, user_name="target_member", is_active=True, token_version=3),
     }
+    for user in users.values():
+        user.created_at = datetime(2026, 12, 16, 9, tzinfo=UTC)
+        user.updated_at = datetime(2026, 12, 17, 10, tzinfo=UTC)
     infos = {current_id: current_info, target_id: target_info}
     role = Role(
         id=role_id, key="project_reader", name="Original", description="Description", level=100,
         is_active=True, is_system=False, is_protected=False, is_super_admin=False, version=7, deleted_at=None,
+        created_at=datetime(2026, 12, 16, 9, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 17, 10, tzinfo=UTC),
     )
     roles = {role_id: role}
     role_infos = {role_id: target_role, manager_role.role_id: manager_role}
@@ -208,6 +216,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> ServiceWorld:
             user.user_id: UserDetails(
                 user.user_name, tuple(item.role_id for item in infos[user.user_id].roles),
                 replace(infos[user.user_id], user_is_active=user.is_active, token_version=user.token_version),
+                user.created_at, user.updated_at,
             ) for user in users
         }
 
@@ -243,6 +252,58 @@ def world(monkeypatch: pytest.MonkeyPatch) -> ServiceWorld:
         users[target_id], role, permission_id, success_audit, denied_audit, update_password, unbind_roles,
         unbind_permissions, role_lookup, password_hash,
     )
+
+
+async def test_repeated_user_enable_keeps_existing_timestamps(world: ServiceWorld) -> None:
+    """已启用用户再次启用时，业务层不修改用户字段，也不把返回时间改成本次请求时间。"""
+    created_at = world.target.created_at
+    updated_at = world.target.updated_at
+    token_version = world.target.token_version
+
+    response = await world.user_service.update_user_status(
+        context=world.context, target_user_id=world.target.user_id, is_active=True,
+    )
+
+    assert world.target.updated_at == updated_at
+    assert world.target.token_version == token_version
+    assert (response.created_at, response.updated_at) == (created_at, updated_at)
+    assert world.success_audit.call_args.kwargs["reason_code"] == "user_status_unchanged"
+
+
+@pytest.mark.parametrize("operation", ("role-update", "role-enable", "role-disable", "role-delete"))
+async def test_role_mutation_reads_updated_time_before_response_and_audit(
+    world: ServiceWorld, operation: str,
+) -> None:
+    """模拟 flush 返回新时间，确认业务先写入，再组装响应和成功审计。"""
+    if operation == "role-enable":
+        world.role.is_active = False
+    created_at = world.role.created_at
+    refreshed_time = datetime(2026, 12, 17, 11, tzinfo=UTC)
+
+    async def refresh_time() -> None:
+        # 本测试只验证顺序；真正的数据库自动更新时间另需 PostgreSQL 验证。
+        world.success_audit.assert_not_called()
+        world.role.updated_at = refreshed_time
+
+    world.session.flush.side_effect = refresh_time
+    response = await world.perform(operation)
+
+    world.session.flush.assert_awaited_once()
+    assert response.role.created_at == created_at
+    assert response.role.updated_at == refreshed_time
+    world.success_audit.assert_called_once()
+    assert world.success_audit.call_args.kwargs["data"].role.updated_at == refreshed_time
+
+
+async def test_repeated_role_enable_keeps_existing_timestamps(world: ServiceWorld) -> None:
+    """已启用角色再次启用时不改字段和版本，响应沿用原有时间。"""
+    created_at, updated_at = world.role.created_at, world.role.updated_at
+
+    response = await world.perform("role-enable")
+
+    assert world.role.version == 7
+    assert (response.role.created_at, response.role.updated_at) == (created_at, updated_at)
+    assert world.success_audit.call_args.kwargs["reason_code"] == "role_status_unchanged"
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
@@ -457,6 +518,8 @@ async def test_admin_key_can_create_an_ordinary_role_without_default_permissions
         assert isinstance(inserted, Role)
         inserted.version = 0
         inserted.deleted_at = None
+        inserted.created_at = datetime(2026, 12, 17, 10, tzinfo=UTC)
+        inserted.updated_at = inserted.created_at
 
     world.session.flush.side_effect = apply_insert_defaults
     response = await world.role_service.create_role(

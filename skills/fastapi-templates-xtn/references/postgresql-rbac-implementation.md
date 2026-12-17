@@ -184,9 +184,10 @@ and preserve every object-policy check described below.
   public contracts live in `schemas/role.py` and `schemas/user.py`;
   `schemas/permission.py` owns the permission catalog contract.
   Each permission list/detail item returns `id`, `key`, `name`, `group_key`,
-  `group_name`, `description` and `api_routes`; each route entry has `method`
-  and the complete `path`. The catalog owns display metadata, without new
-  database fields or changes to role grants.
+  `group_name`, `description`, `api_routes`, `created_at` and `updated_at`.
+  Each route entry has `method` and the complete `path`; the two timestamps
+  come from the permission database row. The code catalog owns display metadata
+  without changing role grants or refreshing those stored timestamps.
   RoleService keeps `_lock_role`, `_check_role_change`, `_check_role_version`
   and response/audit converters before its public methods. Its `_LockedRole`
   holds the current user, target role, `role_info`, `bound_users` and
@@ -684,6 +685,52 @@ commit without loading the user again through its request `Session`. Nested
 `bound_role_ids` contains only roles visible to the current user. Keep the complete
 unfiltered assignments for policy and audit, but never expose a disabled peer or
 higher role ID to an ordinary administrator through the response projection.
+
+`UserResponse` includes the account's timezone-aware `created_at` and `updated_at`
+as ISO 8601 timestamps, including list/detail responses and the shared user
+representation returned by status and role-binding operations. Keep these fields
+in `UserDetails`, read them from the already loaded `User` row, and reuse the
+existing response conversion without another account query.
+
+User lists order by `created_at` descending, then `user_id` ascending for equal
+creation times, before applying pagination. Updating an account does not move it
+to the front of this creation-time order.
+
+Both user timestamps have a non-null PostgreSQL creation default. SQLAlchemy's
+`updated_at` update expression uses the database clock whenever it actually
+updates the `users` row, including password, status and Token-version changes.
+Fetch that generated value with the update so an async transaction can build its
+response and audit snapshot immediately. A read or an unchanged status causes
+no user update and preserves the timestamp. A change only to role relationships
+does not refresh the account timestamp. This ORM rule does not install a trigger
+or maintain timestamps for hand-written SQL outside SQLAlchemy.
+
+`RoleResponse` likewise includes the role's timezone-aware `created_at` and
+`updated_at` in list/detail and shared mutation responses. Role creation gives
+both fields the same PostgreSQL `now()` default. Actual role updates use
+`statement_timestamp()`, including version changes caused by permission edits;
+unchanged operations preserve the existing time. Flush pending role changes
+before building the response and audit snapshot, and fetch the generated value
+with that write through `eager_defaults` and `FetchedValue`. These mapper settings
+install no trigger and do not maintain timestamps for hand-written SQL.
+
+`PermissionResponse` also returns the stored `created_at` and `updated_at` in
+list/detail responses, using the already loaded permission row. Both fields have
+non-null timezone-aware PostgreSQL creation defaults; actual SQLAlchemy updates
+use `statement_timestamp()`. They describe changes to the database row, not edits
+to the code-owned permission names, groups or collected API routes. Those code
+changes do not update the row or its timestamps. Permission APIs remain read-only;
+this ORM rule installs no trigger and does not maintain hand-written SQL times.
+
+For an existing database, its owner must review and add the non-null `updated_at`
+column to both `users` and `roles` before adopting the models. Existing rows may
+use `created_at` as an initial backfill baseline; it cannot reconstruct unknown
+historical update times. The `permissions` table previously had neither field:
+add both non-null timezone-aware columns and backfill from available historical
+records or an explicitly documented migration baseline, not an assumed old
+`created_at`. Unknown historical times cannot be recovered. Follow the existing
+database handoff rather than generating a migration, altering old
+revisions or repairing the schema at startup.
 
 ## Administrative Decision
 
